@@ -1,0 +1,16 @@
+# Keep generated sources, signing material and build outputs out of Git.
+/source/
+/.workspace/
+/artifacts/
+.env*
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.log
+__pycache__/
+node_modules/
+.gradle/

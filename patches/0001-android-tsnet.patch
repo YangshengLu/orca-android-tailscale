@@ -1,0 +1,2483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: YangshengLu <4264470+YangshengLu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:45:45 +0800
+Subject: [PATCH] Add built-in Tailscale transport to the Android client
+
+
+diff --git a/mobile/app.config.js b/mobile/app.config.js
+index be4b3c4373befa6aa69280249802f5603b727b42..4d0cf1710e18a78292ce4d44248e154b4e041910 100644
+--- a/mobile/app.config.js
++++ b/mobile/app.config.js
+@@ -1,3 +1,15 @@
++const { AndroidConfig, withStringsXml } = require('expo/config-plugins')
++
++function withAndroidTailnetLabel(config) {
++  return withStringsXml(config, (mod) => {
++    mod.modResults = AndroidConfig.Strings.setStringItem(
++      [AndroidConfig.Resources.buildResourceItem({ name: 'app_name', value: 'Orca Tailscale' })],
++      mod.modResults
++    )
++    return mod
++  })
++}
++
+ // Bare expo-notifications defaults to sandbox entitlements while non-dev push-token.ts reports production, silently losing TestFlight/App Store pushes.
+ // Derive APNs mode from release workflow env; Expo still supplies app.json, including Fastlane version/buildNumber rewrites, for everything else.
+ const APS_ENVIRONMENT =
+@@ -5,6 +17,11 @@ const APS_ENVIRONMENT =
+ 
+ module.exports = ({ config }) => ({
+   ...config,
++  android: {
++    ...config.android,
++    package: 'dev.orca.app.tailscale',
++    googleServicesFile: undefined
++  },
+   // `expo run` installs a dev-client build cached for the current native fingerprint instead of
+   // rebuilding; scripts/native-client.mjs populates the cache.
+   buildCacheProvider: { plugin: './scripts/native-build-cache.cjs' },
+@@ -12,7 +29,7 @@ module.exports = ({ config }) => ({
+     ...config.ios,
+     entitlements: { ...config.ios?.entitlements, 'aps-environment': APS_ENVIRONMENT }
+   },
+-  plugins: (config.plugins ?? []).map((plugin) =>
++  plugins: [...(config.plugins ?? []), withAndroidTailnetLabel].map((plugin) =>
+     plugin === 'expo-notifications'
+       ? [
+           'expo-notifications',
+diff --git a/mobile/app/h/[hostId]/edit.tsx b/mobile/app/h/[hostId]/edit.tsx
+index 5aabf029f1451fce89d938a83a1983349678da7a..87c9fca65eeedb91fafdcb19fdc81bd67941c1b2 100644
+--- a/mobile/app/h/[hostId]/edit.tsx
++++ b/mobile/app/h/[hostId]/edit.tsx
+@@ -12,6 +12,8 @@ import { useMobileColors } from '../../../src/theme/use-mobile-color-scheme'
+ import { loadHosts, updateHostNameAndEndpoint } from '../../../src/host-catalog/host-store'
+ import { displayHostEndpoint } from '../../../src/transport/hosts/host-endpoint'
+ import { resolveHostEndpointEdit } from '../../../src/transport/hosts/host-endpoint-edit'
++import { isTailscaleEndpoint } from '../../../../src/shared/remote-runtime/remote-runtime-tailscale-hint'
++import { TailnetSettings, useTailnetStatus } from '../../../src/transport/tailscale/TailnetSettings'
+ import {
+   useForgetHostClient,
+   useHostClient,
+@@ -58,6 +60,8 @@ export default function EditHostScreen() {
+   const [loadError, setLoadError] = useState<string | null>(null)
+   const [name, setName] = useState('')
+   const [address, setAddress] = useState('')
++  const [builtInTailscale, setBuiltInTailscale] = useState(false)
++  const tailnetStatus = useTailnetStatus(builtInTailscale)
+   const [saveError, setSaveError] = useState<string | null>(null)
+   const [saving, setSaving] = useState(false)
+   const [confirmRemove, setConfirmRemove] = useState(false)
+@@ -91,6 +95,7 @@ export default function EditHostScreen() {
+         // The field edits the phone's override; an empty field means "use the desktop's name".
+         setName(found.personalName ?? '')
+         setAddress(displayHostEndpoint(found.endpoint))
++        setBuiltInTailscale(found.builtInTailscale === true)
+         setLoadError(null)
+       } catch (err) {
+         if (revision !== routeRevision.current) {
+@@ -127,11 +132,16 @@ export default function EditHostScreen() {
+   const nameTrimmed = name.trim()
+   const nameChanged = host != null && nameTrimmed !== (host.personalName ?? '')
+   const endpointChanged = endpointEdit?.kind === 'changed'
++  const tailnetChanged = host != null && builtInTailscale !== (host.builtInTailscale === true)
++  const needsTailnetAddress =
++    builtInTailscale &&
++    (endpointEdit?.kind === 'invalid' || !isTailscaleEndpoint(endpointEdit?.endpoint))
+   const canSave =
+     host != null &&
+     endpointEdit != null &&
+     endpointEdit.kind !== 'invalid' &&
+-    (nameChanged || endpointChanged) &&
++    (nameChanged || endpointChanged || tailnetChanged) &&
++    !needsTailnetAddress &&
+     !saving
+ 
+   const fieldsNote = saveError ? (
+@@ -149,7 +159,7 @@ export default function EditHostScreen() {
+   ) : undefined
+ 
+   async function handleSave() {
+-    if (!host || !hostId || !endpointEdit || savingRef.current) {
++    if (!host || !hostId || !endpointEdit || needsTailnetAddress || savingRef.current) {
+       return
+     }
+     const nextName = name.trim()
+@@ -160,7 +170,7 @@ export default function EditHostScreen() {
+ 
+     const willRename = nextName !== (host.personalName ?? '')
+     const nextEndpoint = endpointEdit.kind === 'changed' ? endpointEdit.endpoint : undefined
+-    if (!willRename && nextEndpoint === undefined) {
++    if (!willRename && !tailnetChanged && nextEndpoint === undefined) {
+       router.back()
+       return
+     }
+@@ -173,7 +183,8 @@ export default function EditHostScreen() {
+       // Persist name+endpoint atomically; a removed host must throw rather than silently no-op.
+       await updateHostNameAndEndpoint(host.id, {
+         ...(willRename ? { personalName: nextName || null } : {}),
+-        ...(nextEndpoint !== undefined ? { endpoint: nextEndpoint } : {})
++        ...(nextEndpoint !== undefined ? { endpoint: nextEndpoint } : {}),
++        ...(tailnetChanged ? { builtInTailscale } : {})
+       })
+     } catch (err) {
+       if (revision === routeRevision.current) {
+@@ -202,7 +213,7 @@ export default function EditHostScreen() {
+       leave()
+     }
+ 
+-    if (nextEndpoint !== undefined) {
++    if (nextEndpoint !== undefined || tailnetChanged) {
+       // Why: the live client, even one riding the relay, and its primed profile hold the old address.
+       refreshHostClient(host.id)
+     }
+@@ -302,6 +313,13 @@ export default function EditHostScreen() {
+               />
+             </SettingsSection>
+ 
++            <TailnetSettings
++              enabled={builtInTailscale}
++              onChange={setBuiltInTailscale}
++              status={tailnetStatus}
++              needsAddress={needsTailnetAddress}
++            />
++
+             <HostUpdatesSection
+               hostId={host.id}
+               hostName={hostTitle}
+diff --git a/mobile/app/pair-confirm.tsx b/mobile/app/pair-confirm.tsx
+index 55645383bbfb387020093c9bcf7dfb3a6f38032d..a0f844426d75bfe70efc603562c3db5e0f47d24d 100644
+--- a/mobile/app/pair-confirm.tsx
++++ b/mobile/app/pair-confirm.tsx
+@@ -35,6 +35,12 @@ import {
+ } from '../src/pairing/pairing-visuals'
+ import { triggerError, triggerSuccess } from '../src/platform/haptics/haptics'
+ import { getPairingFailureMessage } from '../src/pairing/pairing-failure-message'
++import { isTailscaleEndpoint } from '../../src/shared/remote-runtime/remote-runtime-tailscale-hint'
++import { TextField } from '../src/components/composer-input/TextField'
++import { displayHostEndpoint } from '../src/transport/hosts/host-endpoint'
++import { resolveHostEndpointEdit } from '../src/transport/hosts/host-endpoint-edit'
++import { androidTailnet } from '../src/transport/tailscale/android-tailnet'
++import { TailnetSettings, useTailnetStatus } from '../src/transport/tailscale/TailnetSettings'
+ 
+ type Status = 'awaiting-confirm' | 'connecting' | 'error'
+ 
+@@ -77,6 +83,19 @@ function PairConfirmContent({
+   const activePairingAttemptRef = useRef<PreProfilePairingAttempt | null>(null)
+ 
+   const offer = routeState.offer
++  const [builtInTailscale, setBuiltInTailscale] = useState(false)
++  const [tailnetAddress, setTailnetAddress] = useState(() =>
++    offer && isTailscaleEndpoint(offer.endpoint) ? displayHostEndpoint(offer.endpoint) : ''
++  )
++  const tailnetStatus = useTailnetStatus(builtInTailscale && status === 'awaiting-confirm')
++  const tailnetEdit =
++    offer && builtInTailscale ? resolveHostEndpointEdit(offer.endpoint, tailnetAddress, t) : null
++  const tailnetEndpoint =
++    tailnetEdit && tailnetEdit.kind !== 'invalid' && isTailscaleEndpoint(tailnetEdit.endpoint)
++      ? tailnetEdit.endpoint
++      : null
++  const tailnetReady =
++    !builtInTailscale || (tailnetStatus?.state === 'Running' && tailnetEndpoint !== null)
+   const peerIdentity = offer ? resolvePairingPeerIdentity(offer) : null
+   const resolvedStatus =
+     status === 'awaiting-confirm' && routeState.kind === 'error' ? 'error' : status
+@@ -114,7 +133,7 @@ function PairConfirmContent({
+   }, [])
+ 
+   async function confirm() {
+-    if (!offer) {
++    if (!offer || !tailnetReady) {
+       return
+     }
+     setStatus('connecting')
+@@ -123,9 +142,10 @@ function PairConfirmContent({
+     activePairingAttemptRef.current?.dispose()
+ 
+     const attempt = startPreProfilePairing({
+-      offer,
++      offer: tailnetEndpoint ? { ...offer, endpoint: tailnetEndpoint } : offer,
+       timeoutMs: PAIRING_OVERALL_TIMEOUT_MS,
+       connectOptions: {
++        builtInTailscale: androidTailnet ? builtInTailscale : undefined,
+         onLog: (entry) => {
+           if (!mountedRef.current || activePairingAttemptRef.current !== attempt) {
+             return
+@@ -185,52 +205,83 @@ function PairConfirmContent({
+ 
+   let body
+   if (offer && resolvedStatus === 'awaiting-confirm') {
++    const confirmation = (
++      <MobileStateView
++        icon={Laptop}
++        title={
++          serverName
++            ? t('app.pairConfirm.pairNamedServer', 'Pair with {{server}}?', {
++                server: serverName
++              })
++            : t('app.pairConfirm.pairThisComputer', 'Pair with this computer?')
++        }
++        message={t('app.pairConfirm.onlyYourOwn', 'Only pair with a computer you trust.')}
++      >
++        {peerIdentity && (peerIdentity.endpointHost || peerIdentity.fingerprint) ? (
++          <View style={styles.identityCard}>
++            {peerIdentity.endpointHost ? (
++              <View style={styles.identityRow}>
++                <Text style={styles.identityLabel}>
++                  {t('app.pairConfirm.addressLabel', 'Address')}
++                </Text>
++                <Text style={styles.identityValue} numberOfLines={1} ellipsizeMode="middle">
++                  {peerIdentity.endpointHost}
++                </Text>
++              </View>
++            ) : null}
++            {peerIdentity.fingerprint ? (
++              <View
++                style={[
++                  styles.identityRow,
++                  peerIdentity.endpointHost ? styles.identityRowSeparated : null
++                ]}
++              >
++                <Text style={styles.identityLabel}>
++                  {t('app.pairConfirm.keyFingerprintLabel', 'Key fingerprint')}
++                </Text>
++                <Text style={styles.identityValue} selectable>
++                  {peerIdentity.fingerprint}
++                </Text>
++              </View>
++            ) : null}
++          </View>
++        ) : null}
++        {androidTailnet ? (
++          <>
++            {builtInTailscale ? (
++              <TextField
++                label={t('tailnet.address', 'Tailscale address')}
++                value={tailnetAddress}
++                onChangeText={setTailnetAddress}
++                placeholder="100.x.x.x"
++                autoCapitalize="none"
++                autoCorrect={false}
++                keyboardType="url"
++              />
++            ) : null}
++            <TailnetSettings
++              enabled={builtInTailscale}
++              onChange={setBuiltInTailscale}
++              status={tailnetStatus}
++              needsAddress={tailnetEndpoint === null}
++            />
++          </>
++        ) : null}
++      </MobileStateView>
++    )
+     body = (
+       <>
+-        <MobileStateView
+-          icon={Laptop}
+-          title={
+-            serverName
+-              ? t('app.pairConfirm.pairNamedServer', 'Pair with {{server}}?', {
+-                  server: serverName
+-                })
+-              : t('app.pairConfirm.pairThisComputer', 'Pair with this computer?')
+-          }
+-          message={t('app.pairConfirm.onlyYourOwn', 'Only pair with a computer you trust.')}
+-        >
+-          {peerIdentity && (peerIdentity.endpointHost || peerIdentity.fingerprint) ? (
+-            <View style={styles.identityCard}>
+-              {peerIdentity.endpointHost ? (
+-                <View style={styles.identityRow}>
+-                  <Text style={styles.identityLabel}>
+-                    {t('app.pairConfirm.addressLabel', 'Address')}
+-                  </Text>
+-                  <Text style={styles.identityValue} numberOfLines={1} ellipsizeMode="middle">
+-                    {peerIdentity.endpointHost}
+-                  </Text>
+-                </View>
+-              ) : null}
+-              {peerIdentity.fingerprint ? (
+-                <View
+-                  style={[
+-                    styles.identityRow,
+-                    peerIdentity.endpointHost ? styles.identityRowSeparated : null
+-                  ]}
+-                >
+-                  <Text style={styles.identityLabel}>
+-                    {t('app.pairConfirm.keyFingerprintLabel', 'Key fingerprint')}
+-                  </Text>
+-                  <Text style={styles.identityValue} selectable>
+-                    {peerIdentity.fingerprint}
+-                  </Text>
+-                </View>
+-              ) : null}
+-            </View>
+-          ) : null}
+-        </MobileStateView>
++        {androidTailnet ? (
++          <ScrollView contentContainerStyle={styles.scrollFill} keyboardShouldPersistTaps="handled">
++            {confirmation}
++          </ScrollView>
++        ) : (
++          confirmation
++        )}
+         <View style={[styles.foot, { paddingBottom: Math.max(insets.bottom, spacing.lg) }]}>
+           <SheetPrimaryButton
+             label={t('app.pairConfirm.pairButton', 'Pair')}
++            disabled={!tailnetReady}
+             onPress={() => void confirm()}
+           />
+           <SheetSecondaryButton label={t('common.cancel', 'Cancel')} onPress={cancel} />
+diff --git a/mobile/modules/orca-tailscale/android/.gitignore b/mobile/modules/orca-tailscale/android/.gitignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..84c048a73cc2e5dd24f807669eb99b0ce3123195
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/.gitignore
+@@ -0,0 +1 @@
++/build/
+diff --git a/mobile/modules/orca-tailscale/android/build.gradle b/mobile/modules/orca-tailscale/android/build.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce9af1ebeb03566a74091b65d09e0a1898a9fb17
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/build.gradle
+@@ -0,0 +1,33 @@
++apply plugin: 'com.android.library'
++
++group = 'expo.modules.orcatailnet'
++version = '1.0.0'
++
++def expoModulesCorePlugin = new File(project(':expo-modules-core').projectDir, 'ExpoModulesCorePlugin.gradle')
++apply from: expoModulesCorePlugin
++applyKotlinExpoModulesCorePlugin()
++useCoreDependencies()
++useDefaultAndroidSdkVersions()
++
++def nativeSources = file('../native')
++def nativeLibraries = layout.buildDirectory.dir('goJniLibs')
++def architectures = providers.gradleProperty('reactNativeArchitectures').orElse('arm64-v8a,x86_64')
++def buildGo = tasks.register('buildOrcaTailnet', Exec) {
++    inputs.dir(nativeSources)
++    inputs.property('architectures', architectures)
++    inputs.property('ndkVersion', rootProject.ext.ndkVersion)
++    outputs.dir(nativeLibraries)
++    workingDir nativeSources
++    commandLine 'bash', './build-android.sh', rootProject.ext.ndkVersion,
++        architectures.get(), nativeLibraries.get().asFile.absolutePath
++}
++
++android {
++    namespace 'expo.modules.orcatailnet'
++    defaultConfig {
++        consumerProguardFiles 'consumer-rules.pro'
++    }
++    sourceSets.main.jniLibs.srcDir(nativeLibraries.get().asFile)
++}
++
++tasks.named('preBuild').configure { dependsOn(buildGo) }
+diff --git a/mobile/modules/orca-tailscale/android/consumer-rules.pro b/mobile/modules/orca-tailscale/android/consumer-rules.pro
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6ef9d4c711b72eb59c2169939d0a16b4ef7c1c9
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/consumer-rules.pro
+@@ -0,0 +1,2 @@
++-keep class expo.modules.orcatailnet.OrcaTailnetModule { *; }
++-keep class expo.modules.orcatailnet.TailnetNative { *; }
+diff --git a/mobile/modules/orca-tailscale/android/src/main/AndroidManifest.xml b/mobile/modules/orca-tailscale/android/src/main/AndroidManifest.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..99e3702db1bdfe85902cfdd1835813936433ad67
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/src/main/AndroidManifest.xml
+@@ -0,0 +1,4 @@
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++  <uses-permission android:name="android.permission.INTERNET" />
++  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++</manifest>
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..78125121024941678f372cc24d330c59b7304abc
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+@@ -0,0 +1,128 @@
++package expo.modules.orcatailnet
++
++import android.util.Base64
++import expo.modules.kotlin.modules.Module
++import expo.modules.kotlin.modules.ModuleDefinition
++import org.json.JSONObject
++import java.io.File
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executors
++import java.util.concurrent.RejectedExecutionException
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
++
++class OrcaTailnetModule : Module() {
++  private val readers = Executors.newCachedThreadPool()
++  private val sockets = ConcurrentHashMap<Int, Session>()
++  private var network: TailnetNetwork? = null
++
++  private class Session(val nativeId: Int) {
++    val writer = Executors.newSingleThreadExecutor()
++    val closed = AtomicBoolean()
++  }
++
++  @Synchronized
++  private fun stateDirectory(): String {
++    val context = checkNotNull(appContext.reactContext).applicationContext
++    if (network == null) network = TailnetNetwork(context)
++    return File(context.noBackupFilesDir, "orca-tailnet").absolutePath
++  }
++
++  override fun definition() = ModuleDefinition {
++    Name("OrcaTailnet")
++    Events("tailnetSocket")
++
++    AsyncFunction("status") {
++      val status = JSONObject(TailnetNative.status(stateDirectory()).decodeToString())
++      mapOf("state" to status.getString("state"), "authUrl" to status.optString("authUrl"),
++        "node" to status.optString("node"))
++    }
++
++    Function("open") { id: Int, endpoint: String ->
++      val socket = Session(nextNativeId.incrementAndGet())
++      TailnetNative.create(socket.nativeId)
++      sockets[id] = socket
++      readers.execute { receive(id, socket, endpoint) }
++    }
++
++    Function("send") { id: Int, binary: Boolean, payload: String, bytes: Int ->
++      val socket = sockets[id]
++      if (socket != null && !socket.closed.get()) {
++        try {
++          socket.writer.execute {
++            val data = if (binary) Base64.decode(payload, Base64.NO_WRAP) else payload.toByteArray()
++            if (!TailnetNative.write(socket.nativeId, if (binary) 2 else 1, data)) {
++              finish(id, socket, 1006)
++            } else {
++              event(id, "sent", "bytes" to bytes)
++            }
++          }
++        } catch (error: RejectedExecutionException) {
++          if (!socket.closed.get()) throw error
++        }
++      }
++    }
++
++    AsyncFunction("peerPath") { id: Int ->
++      sockets[id]?.let { TailnetNative.path(it.nativeId).decodeToString() } ?: "unknown"
++    }
++
++    Function("close") { id: Int ->
++      sockets[id]?.let { finish(id, it, 1000) }
++    }
++
++    OnDestroy {
++      sockets.forEach { (id, socket) -> finish(id, socket, null) }
++      readers.shutdownNow()
++      synchronized(this@OrcaTailnetModule) {
++        network?.close()
++        network = null
++      }
++    }
++  }
++
++  private fun receive(id: Int, socket: Session, endpoint: String) {
++    try {
++      val error = TailnetNative.open(socket.nativeId, stateDirectory(), endpoint).decodeToString()
++      if (error.isNotEmpty()) {
++        if (!socket.closed.get()) event(id, "error", "message" to error)
++        return
++      }
++      if (socket.closed.get()) return
++      event(id, "open")
++      while (!socket.closed.get()) {
++        val frame = TailnetNative.read(socket.nativeId)
++        when (frame.firstOrNull()?.toInt()) {
++          1 -> event(id, "text", "data" to frame.decodeToString(startIndex = 1))
++          2 -> event(id, "binary", "data" to Base64.encodeToString(frame, 1, frame.size - 1, Base64.NO_WRAP))
++          0 -> {
++            val code = ((frame[1].toInt() and 255) shl 8) or (frame[2].toInt() and 255)
++            finish(id, socket, code)
++            return
++          }
++          else -> return
++        }
++      }
++    } catch (_: Exception) {
++      if (!socket.closed.get()) event(id, "error", "message" to "Built-in Tailscale socket failed")
++    } finally {
++      finish(id, socket, 1006)
++    }
++  }
++
++  private fun finish(id: Int, socket: Session, code: Int?) {
++    if (!socket.closed.compareAndSet(false, true)) return
++    sockets.remove(id, socket)
++    socket.writer.shutdownNow()
++    TailnetNative.close(socket.nativeId)
++    if (code != null) event(id, "close", "code" to code)
++  }
++
++  private fun event(id: Int, type: String, vararg payload: Pair<String, Any>) {
++    sendEvent("tailnetSocket", mapOf("id" to id, "type" to type, *payload))
++  }
++
++  private companion object {
++    val nextNativeId = AtomicInteger()
++  }
++}
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d703d558ee52dcce3688ad07a455aef9045a064b
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+@@ -0,0 +1,14 @@
++package expo.modules.orcatailnet
++
++internal object TailnetNative {
++  init { System.loadLibrary("orca_tailnet") }
++
++  external fun network(snapshot: ByteArray)
++  external fun status(directory: String): ByteArray
++  external fun create(id: Int)
++  external fun open(id: Int, directory: String, endpoint: String): ByteArray
++  external fun read(id: Int): ByteArray
++  external fun write(id: Int, kind: Int, data: ByteArray): Boolean
++  external fun path(id: Int): ByteArray
++  external fun close(id: Int)
++}
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..61aaa8bbd3e559a28968bf4bed2b64fa6a97bac5
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt
+@@ -0,0 +1,49 @@
++package expo.modules.orcatailnet
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.LinkProperties
++import android.net.Network
++import org.json.JSONArray
++import org.json.JSONObject
++import java.net.NetworkInterface
++import java.util.Collections
++
++internal class TailnetNetwork(context: Context) : AutoCloseable {
++  private val connectivity = context.getSystemService(ConnectivityManager::class.java)
++  private val callback = object : ConnectivityManager.NetworkCallback() {
++    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = publish()
++    override fun onLost(network: Network) = publish()
++  }
++
++  init {
++    publish()
++    connectivity.registerDefaultNetworkCallback(callback)
++  }
++
++  private fun publish() {
++    val link = connectivity.activeNetwork?.let { connectivity.getLinkProperties(it) }
++    val interfaces = JSONArray()
++    val platformInterfaces = runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()) }
++      .getOrDefault(emptyList())
++    for (nic in platformInterfaces) {
++      interfaces.put(JSONObject().apply {
++        put("name", nic.name)
++        put("index", nic.index)
++        put("mtu", runCatching { nic.mtu }.getOrDefault(0))
++        put("up", runCatching { nic.isUp }.getOrDefault(false))
++        put("loopback", runCatching { nic.isLoopback }.getOrDefault(false))
++        put("prefixes", JSONArray(nic.interfaceAddresses.map {
++          "${it.address.hostAddress?.substringBefore('%')}/${it.networkPrefixLength}"
++        }))
++      })
++    }
++    TailnetNative.network(JSONObject().apply {
++      put("defaultInterface", link?.interfaceName.orEmpty())
++      put("gateway", link?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress.orEmpty())
++      put("interfaces", interfaces)
++    }.toString().toByteArray())
++  }
++
++  override fun close() = connectivity.unregisterNetworkCallback(callback)
++}
+diff --git a/mobile/modules/orca-tailscale/expo-module.config.json b/mobile/modules/orca-tailscale/expo-module.config.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8d7102111a5014bdfa49572abc5b214e0512927
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/expo-module.config.json
+@@ -0,0 +1,6 @@
++{
++  "platforms": ["android"],
++  "android": {
++    "modules": ["expo.modules.orcatailnet.OrcaTailnetModule"]
++  }
++}
+diff --git a/mobile/modules/orca-tailscale/native/android.go b/mobile/modules/orca-tailscale/native/android.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f5056f589ef10255c2a00ca383996839ea9f373
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/android.go
+@@ -0,0 +1,171 @@
++//go:build android
++
++package main
++
++/*
++#include <stdlib.h>
++
++typedef struct {
++	void *data;
++	int size;
++} orca_bytes;
++*/
++import "C"
++
++import (
++	"context"
++	"encoding/json"
++	"log"
++	"net"
++	"net/netip"
++	"net/url"
++	"sync/atomic"
++	"time"
++	"unsafe"
++
++	"tailscale.com/net/netmon"
++)
++
++type networkSnapshot struct {
++	DefaultInterface string
++	Gateway          string
++	Interfaces       []struct {
++		Name     string
++		Index    int
++		MTU      int
++		Up       bool
++		Loopback bool
++		Prefixes []string
++	}
++}
++
++var networkInterfaces atomic.Pointer[[]netmon.Interface]
++var networkMonitor atomic.Pointer[netmon.Monitor]
++
++func init() {
++	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
++		if interfaces := networkInterfaces.Load(); interfaces != nil {
++			return *interfaces, nil
++		}
++		return nil, nil
++	})
++}
++
++//export orca_network
++func orca_network(data unsafe.Pointer, size C.int) {
++	var snapshot networkSnapshot
++	if json.Unmarshal(C.GoBytes(data, size), &snapshot) != nil {
++		return
++	}
++	list := make([]netmon.Interface, 0, len(snapshot.Interfaces))
++	for _, item := range snapshot.Interfaces {
++		iface := &net.Interface{Index: item.Index, Name: item.Name, MTU: item.MTU}
++		if item.Up {
++			iface.Flags |= net.FlagUp
++		}
++		if item.Loopback {
++			iface.Flags |= net.FlagLoopback
++		}
++		addrs := make([]net.Addr, 0, len(item.Prefixes))
++		for _, text := range item.Prefixes {
++			if prefix, err := netip.ParsePrefix(text); err == nil {
++				addrs = append(addrs, &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), prefix.Addr().BitLen())})
++			}
++		}
++		list = append(list, netmon.Interface{Interface: iface, AltAddrs: addrs})
++	}
++	networkInterfaces.Store(&list)
++	netmon.UpdateLastKnownDefaultRouteInterface(snapshot.DefaultInterface)
++	netmon.UpdateLastKnownDefaultGateway(snapshot.Gateway)
++	if monitor := networkMonitor.Load(); monitor != nil {
++		monitor.InjectEvent()
++	}
++}
++
++func copyToNative(data []byte) C.orca_bytes {
++	if len(data) == 0 {
++		return C.orca_bytes{}
++	}
++	return C.orca_bytes{data: C.CBytes(data), size: C.int(len(data))}
++}
++
++//export orca_status
++func orca_status(dir *C.char) C.orca_bytes {
++	state := struct {
++		State   string `json:"state"`
++		AuthURL string `json:"authUrl,omitempty"`
++		Node    string `json:"node,omitempty"`
++	}{State: "Unavailable"}
++	if node, err := startNode(C.GoString(dir)); err == nil {
++		networkMonitor.Store(node.Sys().NetMon.Get())
++		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++		defer cancel()
++		if client, err := node.LocalClient(); err == nil {
++			if status, err := client.StatusWithoutPeers(ctx); err == nil {
++				state.State = status.BackendState
++				if auth, err := url.Parse(status.AuthURL); err == nil && auth.Scheme == "https" && auth.Hostname() != "" && auth.User == nil {
++					state.AuthURL = status.AuthURL
++				}
++				if status.Self != nil {
++					state.Node = status.Self.DNSName
++				}
++			}
++		}
++	}
++	data, _ := json.Marshal(state)
++	return copyToNative(data)
++}
++
++//export orca_create
++func orca_create(id C.int) {
++	ctx, cancel := context.WithCancel(context.Background())
++	sessions.Store(int(id), &session{ctx: ctx, cancel: cancel})
++}
++
++//export orca_open
++func orca_open(id C.int, dir, endpoint *C.char) C.orca_bytes {
++	s, ok := sessions.Load(int(id))
++	if !ok {
++		return copyToNative([]byte("Connection closed"))
++	}
++	server, err := startNode(C.GoString(dir))
++	if err != nil {
++		log.Printf("orca-tailnet: startup failed: %v", err)
++		return copyToNative([]byte("Could not start the built-in Tailscale node"))
++	}
++	networkMonitor.Store(server.Sys().NetMon.Get())
++	return copyToNative([]byte(s.(*session).open(server, C.GoString(endpoint))))
++}
++
++//export orca_read
++func orca_read(id C.int) C.orca_bytes {
++	if value, ok := sessions.Load(int(id)); ok {
++		return copyToNative(value.(*session).read())
++	}
++	return C.orca_bytes{}
++}
++
++//export orca_write
++func orca_write(id, kind C.int, data unsafe.Pointer, size C.int) C.int {
++	if value, ok := sessions.Load(int(id)); ok && value.(*session).write(int(kind), C.GoBytes(data, size)) {
++		return 1
++	}
++	return 0
++}
++
++//export orca_path
++func orca_path(id C.int) C.orca_bytes {
++	if value, ok := sessions.Load(int(id)); ok {
++		return copyToNative([]byte(value.(*session).path()))
++	}
++	return copyToNative([]byte("unknown"))
++}
++
++//export orca_close
++func orca_close(id C.int) {
++	if value, ok := sessions.LoadAndDelete(int(id)); ok {
++		session := value.(*session)
++		session.cancel()
++		go session.close()
++	}
++}
+diff --git a/mobile/modules/orca-tailscale/native/build-android.sh b/mobile/modules/orca-tailscale/native/build-android.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..092dc1cc2aa1af2276299eb3c0e624f81bf68720
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/build-android.sh
+@@ -0,0 +1,30 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++ndk_version=$1
++architectures=$2
++output=$3
++ndk_bin="${ANDROID_HOME:?}/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin"
++
++if [[ $(go env GOVERSION) != go1.27.5 ]]; then
++  echo 'The Android Tailscale module requires Go 1.27.5.' >&2
++  exit 1
++fi
++
++mkdir -p "$output"
++IFS=, read -ra android_abis <<< "$architectures"
++for abi in "${android_abis[@]}"; do
++  case "$abi" in
++    arm64-v8a) go_arch=arm64; ndk_arch=aarch64-linux-android ;;
++    x86_64) go_arch=amd64; ndk_arch=x86_64-linux-android ;;
++    armeabi-v7a) go_arch=arm; ndk_arch=armv7a-linux-androideabi ;;
++    x86) go_arch=386; ndk_arch=i686-linux-android ;;
++    *) echo "Unsupported Android ABI $abi" >&2; exit 1 ;;
++  esac
++  mkdir -p "$output/$abi"
++  GOOS=android GOARCH="$go_arch" GOARM=7 CGO_ENABLED=1 CC="$ndk_bin/${ndk_arch}24-clang" \
++    go build -mod=readonly -trimpath -buildvcs=false -buildmode=c-shared \
++    -ldflags='-s -w -extldflags=-Wl,-z,max-page-size=16384' \
++    -o "$output/$abi/liborca_tailnet.so" .
++  rm "$output/$abi/liborca_tailnet.h"
++done
+diff --git a/mobile/modules/orca-tailscale/native/go.mod b/mobile/modules/orca-tailscale/native/go.mod
+new file mode 100644
+index 0000000000000000000000000000000000000000..9709951bd9a74e5d0dbd710eedaf3a09f32a0c12
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/go.mod
+@@ -0,0 +1,105 @@
++module orca.local/android/tailnet
++
++go 1.27.5
++
++require (
++	github.com/coder/websocket v1.8.15
++	tailscale.com v1.106.8
++)
++
++require (
++	9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f // indirect
++	filippo.io/edwards25519 v1.2.0 // indirect
++	github.com/BurntSushi/toml v1.6.0 // indirect
++	github.com/akutz/memconn v0.1.0 // indirect
++	github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e // indirect
++	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be // indirect
++	github.com/aws/aws-sdk-go-v2 v1.47.3 // indirect
++	github.com/aws/aws-sdk-go-v2/config v1.33.9 // indirect
++	github.com/aws/aws-sdk-go-v2/credentials v1.20.9 // indirect
++	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.3 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.6 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.6 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.6 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.21 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.6 // indirect
++	github.com/aws/aws-sdk-go-v2/service/signin v1.10.4 // indirect
++	github.com/aws/aws-sdk-go-v2/service/ssm v1.77.0 // indirect
++	github.com/aws/aws-sdk-go-v2/service/sso v1.38.4 // indirect
++	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.43.4 // indirect
++	github.com/aws/aws-sdk-go-v2/service/sts v1.51.4 // indirect
++	github.com/aws/smithy-go v1.28.5 // indirect
++	github.com/axiomhq/hyperloglog v0.2.6 // indirect
++	github.com/benbjohnson/immutable v0.4.3 // indirect
++	github.com/bradfitz/reco v0.0.0-20260929154613-b883fbd17e3f // indirect
++	github.com/coreos/go-iptables v0.8.0 // indirect
++	github.com/creachadair/msync v0.10.1 // indirect
++	github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8 // indirect
++	github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca // indirect
++	github.com/dgryski/go-metro v0.0.0-20250106013310-edb8663e5e33 // indirect
++	github.com/digitalocean/go-smbios v0.0.0-20180907143718-390a4f403a8e // indirect
++	github.com/djherbis/times v1.6.0 // indirect
++	github.com/fxamacker/cbor/v2 v2.9.3 // indirect
++	github.com/gaissmai/bart v0.29.0 // indirect
++	github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3 // indirect
++	github.com/go-ole/go-ole v1.3.0 // indirect
++	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9 // indirect
++	github.com/go4org/plan9netshell v0.0.0-20250324183649-788daa080737 // indirect
++	github.com/godbus/dbus/v5 v5.2.2 // indirect
++	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
++	github.com/google/btree v1.1.3 // indirect
++	github.com/google/go-cmp v0.7.0 // indirect
++	github.com/google/go-tpm v0.9.8 // indirect
++	github.com/google/nftables v0.3.0 // indirect
++	github.com/google/uuid v1.6.0 // indirect
++	github.com/hdevalence/ed25519consensus v0.2.0 // indirect
++	github.com/huin/goupnp v1.3.0 // indirect
++	github.com/insomniacslk/dhcp v0.0.0-20260901064844-234b97448fae // indirect
++	github.com/jellydator/ttlcache/v3 v3.4.1 // indirect
++	github.com/jsimonetti/rtnetlink v1.4.2 // indirect
++	github.com/kamstrup/intmap v0.5.2 // indirect
++	github.com/klauspost/compress v1.20.2 // indirect
++	github.com/kortschak/wol v0.0.0-20200729010619-da482cc4850a // indirect
++	github.com/kr/fs v0.1.0 // indirect
++	github.com/mdlayher/genetlink v1.4.0 // indirect
++	github.com/mdlayher/netlink v1.11.2 // indirect
++	github.com/mdlayher/sdnotify v1.0.0 // indirect
++	github.com/mdlayher/socket v0.7.0 // indirect
++	github.com/mitchellh/go-ps v1.0.0 // indirect
++	github.com/pierrec/lz4/v4 v4.1.26 // indirect
++	github.com/pires/go-proxyproto v0.15.0 // indirect
++	github.com/pkg/sftp v1.13.11 // indirect
++	github.com/safchain/ethtool v0.7.0 // indirect
++	github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d // indirect
++	github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a // indirect
++	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55 // indirect
++	github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f // indirect
++	github.com/tailscale/netlink v1.1.1-0.20240822203006-4d49adab4de7 // indirect
++	github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc // indirect
++	github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea // indirect
++	github.com/tailscale/wf v0.0.0-20240214030419-6fbb0a674ee6 // indirect
++	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 // indirect
++	github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e // indirect
++	github.com/u-root/u-root v0.16.0 // indirect
++	github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701 // indirect
++	github.com/vishvananda/netns v0.0.5 // indirect
++	github.com/x448/float16 v0.8.4 // indirect
++	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
++	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
++	golang.org/x/crypto v0.59.0 // indirect
++	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
++	golang.org/x/exp/typeparams v0.0.0-20260811152304-ee035b5b010f // indirect
++	golang.org/x/mod v0.43.0 // indirect
++	golang.org/x/net v0.62.0 // indirect
++	golang.org/x/oauth2 v0.37.0 // indirect
++	golang.org/x/sync v0.25.0 // indirect
++	golang.org/x/sys v0.50.0 // indirect
++	golang.org/x/term v0.48.0 // indirect
++	golang.org/x/text v0.44.0 // indirect
++	golang.org/x/time v0.16.0 // indirect
++	golang.org/x/tools v0.52.0 // indirect
++	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
++	golang.zx2c4.com/wireguard/windows v1.0.1 // indirect
++	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e // indirect
++	honnef.co/go/tools v0.8.1 // indirect
++)
+diff --git a/mobile/modules/orca-tailscale/native/go.sum b/mobile/modules/orca-tailscale/native/go.sum
+new file mode 100644
+index 0000000000000000000000000000000000000000..a97e8adea47435437cf3a04fefb6858ea97a625a
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/go.sum
+@@ -0,0 +1,262 @@
++9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f h1:1C7nZuxUMNz7eiQALRfiqNOm04+m3edWlRff/BYHf0Q=
++9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f/go.mod h1:hHyrZRryGqVdqrknjq5OWDLGCTJ2NeEvtrpR96mjraM=
++filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
++filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
++filippo.io/mkcert v1.4.4 h1:8eVbbwfVlaqUM7OwuftKc2nuYOoTDQWqsoXmzoXZdbc=
++filippo.io/mkcert v1.4.4/go.mod h1:VyvOchVuAye3BoUsPUOOofKygVwLV2KQMVFJNRq+1dA=
++github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=
++github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
++github.com/akutz/memconn v0.1.0 h1:NawI0TORU4hcOMsMr11g7vwlCdkYeLKXBcxWu2W/P8A=
++github.com/akutz/memconn v0.1.0/go.mod h1:Jo8rI7m0NieZyLI5e2CDlRdRqRRB4S7Xp77ukDjH+Fw=
++github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e h1:4dAU9FXIyQktpoUAgOJK3OTFc/xug0PCXYCqU0FgDKI=
++github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e/go.mod h1:cEWa1LVoE5KvSD9ONXsZrj0z6KqySlCCNKHlLzbqAt4=
++github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be h1:9AeTilPcZAjCFIImctFaOjnTIavg87rW78vTPkQqLI8=
++github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be/go.mod h1:ySMOLuWl6zY27l47sB3qLNK6tF2fkHG55UZxx8oIVo4=
++github.com/aws/aws-sdk-go-v2 v1.47.3 h1:HRoT/MkNi3bjO5xF4dCzLzvVmkvRGHj3/cLINDnJejk=
++github.com/aws/aws-sdk-go-v2 v1.47.3/go.mod h1:xSl+OSI5ZUw6bSMupWc218zE5Pl+65MCCu3ySWFY99A=
++github.com/aws/aws-sdk-go-v2/config v1.33.9 h1:Hv6bcQUJVnmuWaKjqD6Ot8sE75NrWsWV20oGT5aWle0=
++github.com/aws/aws-sdk-go-v2/config v1.33.9/go.mod h1:ivowmrZNfBQLcg4QkaItgi5wae4Bzot9RzIdbY1hfTg=
++github.com/aws/aws-sdk-go-v2/credentials v1.20.9 h1:SNO55PnWhaDafsOcv16lCA0kdoFMl/YlegWoVsU02s0=
++github.com/aws/aws-sdk-go-v2/credentials v1.20.9/go.mod h1:+2reOTRtdD3VSBqpRDNwrZIYy8yMCYa7oK3WKTJ/I1I=
++github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.3 h1:gr3b87OLB29jymWPzp/CAyXwQRJVE+sC4Wm0qBIKHsk=
++github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.3/go.mod h1:BRjf4L/Yx2hY54o+ZibPbLJyMMeSwqYQXwcJfqW66a8=
++github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.6 h1:CqL8NN3p4I0JTwwV5MEoatIl4Y2amZ2X9dRD+0hbRL0=
++github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.6/go.mod h1:exdJ32hMqXl0Wyo6NwqEC5yIhtua3+PDaKE8P29m4qE=
++github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.6 h1:FpBq24TG6WVSObTNhQOv7Q0088rounUUlwn3zlNItkM=
++github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.6/go.mod h1:ONzdPVYC95oBOu0VWNEsKEntcoemP3xVKjT+qWml1s4=
++github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.6 h1:Qmn60RWuk9+bd2ddvJJqwf3Cpac3VvGMOdbGemtUhX4=
++github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.6/go.mod h1:h/YJhe4AVyQxEUMluph10iqV7mjajH7A9L+BHF5ppis=
++github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.21 h1:e6YW5uME30TkrElR+4/xcY7NB6CCj2dcv7vtmGXhfhQ=
++github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.21/go.mod h1:obpHAMP693+f3/A8PkLhIqfK1C+NWWn8zXzqD3OH520=
++github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.6 h1:LHHdobjo5le1sjJdolitV7uVvYg3wkaeM1Ju2fDgeZQ=
++github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.6/go.mod h1:CBGB0evAiaMD3Lk4wPO7LQCcCZLuhzL5Qf/wfEUHQ5w=
++github.com/aws/aws-sdk-go-v2/service/signin v1.10.4 h1:tvpDjuUvgKURf3Yk4hOaGbZ4QdY+070OWcA5d6LUv2A=
++github.com/aws/aws-sdk-go-v2/service/signin v1.10.4/go.mod h1:3ibVKg5Ng82Zby8++jELTD2nHxiPk2DJRLEeW/LKp8M=
++github.com/aws/aws-sdk-go-v2/service/ssm v1.77.0 h1:JqKSBJlS68F4nxoPLwD7tB3lJ3gWEK9p+7eOiBE/lsM=
++github.com/aws/aws-sdk-go-v2/service/ssm v1.77.0/go.mod h1:5TMMHmQGjCODMeIopSNfxkan11jG0SmFpyjcMvCLzHA=
++github.com/aws/aws-sdk-go-v2/service/sso v1.38.4 h1:ChCtagixSFOxltv0o6E3NT8F7ksvZtZGPwUBynO5Nmk=
++github.com/aws/aws-sdk-go-v2/service/sso v1.38.4/go.mod h1:+FEO9jrVMpc9oN3CdAxJbtlQEu3z8UddDPSedpeM3PY=
++github.com/aws/aws-sdk-go-v2/service/ssooidc v1.43.4 h1:j6c+HA4AoS0EBEjArPjavFEBrucJEryfrQU0TffmACk=
++github.com/aws/aws-sdk-go-v2/service/ssooidc v1.43.4/go.mod h1:RhghaXUk9q66VtOQUX1FdPddQuHnqQZzbB0fEYXmPRA=
++github.com/aws/aws-sdk-go-v2/service/sts v1.51.4 h1:OKEfbf2tcfsF2pBk/S9QqNpo6alaAtiBs4hysCsBjPw=
++github.com/aws/aws-sdk-go-v2/service/sts v1.51.4/go.mod h1:mCd6qGo9b8hTtfjgsmNkFlzwjyce4owd7HDVFnCLXhM=
++github.com/aws/smithy-go v1.28.5 h1:OqbqKtzY9NUnr2yAe9+hiTdFb20tNaK/lI0PMOGXX9k=
++github.com/aws/smithy-go v1.28.5/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
++github.com/axiomhq/hyperloglog v0.2.6 h1:sRhvvF3RIXWQgAXaTphLp4yJiX4S0IN3MWTaAgZoRJw=
++github.com/axiomhq/hyperloglog v0.2.6/go.mod h1:YjX/dQqCR/7QYX0g8mu8UZAjpIenz1FKM71UEsjFoTo=
++github.com/benbjohnson/immutable v0.4.3 h1:GYHcksoJ9K6HyAUpGxwZURrbTkXA0Dh4otXGqbhdrjA=
++github.com/benbjohnson/immutable v0.4.3/go.mod h1:qJIKKSmdqz1tVzNtst1DZzvaqOU1onk1rc03IeM3Owk=
++github.com/bradfitz/reco v0.0.0-20260929154613-b883fbd17e3f h1:jdXGSp5Ge5/kzikuxGOw9+6HSStUjkNBJZjGNtpItek=
++github.com/bradfitz/reco v0.0.0-20260929154613-b883fbd17e3f/go.mod h1:oiCPXxBoDKSkb/RGEZwAZk8y/fwDlQ1vYlBbNRxPysw=
++github.com/bramvdbogaerde/go-scp v1.6.1 h1:HE63uMkmMEB62JwqdRrVqRTBi7H/L/rkTp8TPC7uffY=
++github.com/bramvdbogaerde/go-scp v1.6.1/go.mod h1:Lqx75BOgAvQoeBbPuPN/MfU3jf5tlfZVmUqpPbSZkZc=
++github.com/cilium/ebpf v0.22.0 h1:v2ktp0roffpMOj2MMf3idtCQZOsAoC4BJbAJN+ke2bY=
++github.com/cilium/ebpf v0.22.0/go.mod h1:CDzZbe2hC5JjlDC+CY3KFCzlYwN4gbxppYM+Z10bQt4=
++github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
++github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
++github.com/coreos/go-iptables v0.8.0 h1:MPc2P89IhuVpLI7ETL/2tx3XZ61VeICZjYqDEgNsPRc=
++github.com/coreos/go-iptables v0.8.0/go.mod h1:Qe8Bv2Xik5FyTXwgIbLAnv2sWSBmvWdFETJConOQ//Q=
++github.com/creachadair/mds v0.31.0 h1:h4SXXgallvZfD8CFQnQNAOtBkUGpZjPwNBRQpHpHM/g=
++github.com/creachadair/mds v0.31.0/go.mod h1:IZ3oLffgVNZ4O5WXTPxx7EX5ilSl1ypdv5FekYyynyI=
++github.com/creachadair/msync v0.10.1 h1:14jT5Ujob64Zp2D3ZcUidayDMoXikhmYN8xBxEuPKPk=
++github.com/creachadair/msync v0.10.1/go.mod h1:dFf4Z0cxE2nibFmAdq5OqTuGn++GgEqA9JuKH+7ceSA=
++github.com/creachadair/taskgroup v0.14.4 h1:ttR8StLWmYA1O6x96YlTpQLXjKyRpO4RBo+OcO6W6C0=
++github.com/creachadair/taskgroup v0.14.4/go.mod h1:uhCtIEsa7zpeMAFixddhCYjbJi7e4JMyU7OXUygkSsg=
++github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8 h1:CY3gjC7naqYGLMiywvj3suPfa1i0p/QEr7o8ujxL/2M=
++github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
++github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
++github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca h1:h1Awca4lQOspNR/2eeo04Ricn5NixDX9mb17WSAgLhQ=
++github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca/go.mod h1:2TGl1jRJrRpbzykmg7asHm3h08TqutUgQqY5v9k/g3c=
++github.com/dgryski/go-metro v0.0.0-20250106013310-edb8663e5e33 h1:ucRHb6/lvW/+mTEIGbvhcYU3S8+uSNkuMjx/qZFfhtM=
++github.com/dgryski/go-metro v0.0.0-20250106013310-edb8663e5e33/go.mod h1:c9O8+fpSOX1DM8cPNSkX/qsBWdkD4yd2dpciOWQjpBw=
++github.com/digitalocean/go-smbios v0.0.0-20180907143718-390a4f403a8e h1:vUmf0yezR0y7jJ5pceLHthLaYf4bA5T14B6q39S4q2Q=
++github.com/digitalocean/go-smbios v0.0.0-20180907143718-390a4f403a8e/go.mod h1:YTIHhz/QFSYnu/EhlF2SpU2Uk+32abacUYA5ZPljz1A=
++github.com/djherbis/times v1.6.0 h1:w2ctJ92J8fBvWPxugmXIv7Nz7Q3iDMKNx9v5ocVH20c=
++github.com/djherbis/times v1.6.0/go.mod h1:gOHeRAz2h+VJNZ5Gmc/o7iD9k4wW7NMVqieYCY99oc0=
++github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
++github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
++github.com/fxamacker/cbor/v2 v2.9.3 h1:oQBnFATpNdY8gJHTndDDv5Xl4QqNaz51G5LLEPhng3Q=
++github.com/fxamacker/cbor/v2 v2.9.3/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj23V5ytsSxQ=
++github.com/gaissmai/bart v0.29.0 h1:wO6HGE8g9YE0Wm0bCpYxwRzfQ4+fbJKOhL64e5ACGCI=
++github.com/gaissmai/bart v0.29.0/go.mod h1:GREWQfTLRWz/c5FTOsIw+KkscuFkIV5t8Rp7Nd1Td5c=
++github.com/github/fakeca v0.1.0 h1:Km/MVOFvclqxPM9dZBC4+QE564nU4gz4iZ0D9pMw28I=
++github.com/github/fakeca v0.1.0/go.mod h1:+bormgoGMMuamOscx7N91aOuUST7wdaJ2rNjeohylyo=
++github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3 h1:UADEEmDKgfXbtnGJZ97beY5XLo9ZechG1nlU4KnRrkE=
++github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3/go.mod h1:tphK2c80bpPhMOI4v6bIc2xWywPfbqi1Z06+RcrMkDg=
++github.com/go-ole/go-ole v1.3.0 h1:Dt6ye7+vXGIKZ7Xtk4s6/xVdGDQynvom7xCFEdWr6uE=
++github.com/go-ole/go-ole v1.3.0/go.mod h1:5LS6F96DhAwUc7C+1HLexzMXY1xGRSryjyPPKW6zv78=
++github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9 h1:J8S+Ms89nvHX1F9Ma2m3KhdTl41ZhbFKMyAJqvDA+iE=
++github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9/go.mod h1:OGmRfY/9QEK2P5zCRtmqfbCF283xPkU2dvVA4MvbvpI=
++github.com/go4org/plan9netshell v0.0.0-20250324183649-788daa080737 h1:cf60tHxREO3g1nroKr2osU3JWZsJzkfi7rEg+oAB0Lo=
++github.com/go4org/plan9netshell v0.0.0-20250324183649-788daa080737/go.mod h1:MIS0jDzbU/vuM9MC4YnBITCv+RYuTRq8dJzmCrFsK9g=
++github.com/godbus/dbus/v5 v5.2.2 h1:TUR3TgtSVDmjiXOgAAyaZbYmIeP3DPkld3jgKGV8mXQ=
++github.com/godbus/dbus/v5 v5.2.2/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
++github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 h1:f+oWsMOmNPc8JmEHVZIycC7hBoQxHH9pNKQORJNozsQ=
++github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8/go.mod h1:wcDNUvekVysuuOpQKo3191zZyTpiI6se1N1ULghS0sw=
++github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
++github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
++github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
++github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
++github.com/google/go-tpm v0.9.8 h1:slArAR9Ft+1ybZu0lBwpSmpwhRXaa85hWtMinMyRAWo=
++github.com/google/go-tpm v0.9.8/go.mod h1:h9jEsEECg7gtLis0upRBQU+GhYVH6jMjrFxI8u6bVUY=
++github.com/google/go-tpm-tools v0.3.13-0.20230620182252-4639ecce2aba h1:qJEJcuLzH5KDR0gKc0zcktin6KSAwL7+jWKBYceddTc=
++github.com/google/go-tpm-tools v0.3.13-0.20230620182252-4639ecce2aba/go.mod h1:EFYHy8/1y2KfgTAsx7Luu7NGhoxtuVHnNo8jE7FikKc=
++github.com/google/nftables v0.3.0 h1:bkyZ0cbpVeMHXOrtlFc8ISmfVqq5gPJukoYieyVmITg=
++github.com/google/nftables v0.3.0/go.mod h1:BCp9FsrbF1Fn/Yu6CLUc9GGZFw/+hsxfluNXXmxBfRM=
++github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
++github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
++github.com/hdevalence/ed25519consensus v0.2.0 h1:37ICyZqdyj0lAZ8P4D1d1id3HqbbG1N3iBb1Tb4rdcU=
++github.com/hdevalence/ed25519consensus v0.2.0/go.mod h1:w3BHWjwJbFU29IRHL1Iqkw3sus+7FctEyM4RqDxYNzo=
++github.com/hugelgupf/vmtest v0.0.0-20240307030256-5d9f3d34a58d h1:nP8SfQJqruIVSWYJTuYc37jLHEY1Z0fF+zKSrs3K/C8=
++github.com/hugelgupf/vmtest v0.0.0-20240307030256-5d9f3d34a58d/go.mod h1:B63hDJMhTupLWCHwopAyEo7wRFowx9kOc8m8j1sfOqE=
++github.com/huin/goupnp v1.3.0 h1:UvLUlWDNpoUdYzb2TCn+MuTWtcjXKSza2n6CBdQ0xXc=
++github.com/huin/goupnp v1.3.0/go.mod h1:gnGPsThkYa7bFi/KWmEysQRf48l2dvR5bxr2OFckNX8=
++github.com/insomniacslk/dhcp v0.0.0-20260901064844-234b97448fae h1:nXGg65fXsylSUTNNWwvHuQsXev7mhIzQTnZREPTbWzs=
++github.com/insomniacslk/dhcp v0.0.0-20260901064844-234b97448fae/go.mod h1:tGfUTcnFYGYvVNCaZZhwlJySU/fQQxh9TmpsFzWXnnY=
++github.com/jellydator/ttlcache/v3 v3.4.1 h1:bOdXmXiycyK6E6Qjyuj5vl+/vU3SCOoDs8a86NbHjAQ=
++github.com/jellydator/ttlcache/v3 v3.4.1/go.mod h1:j7LO12PNghFg5+0v9budMAT4rDK4JY969jb9vOdOBBk=
++github.com/jsimonetti/rtnetlink v1.4.2 h1:Df9w9TZ3npHTyDn0Ev9e1uzmN2odmXd0QX+J5GTEn90=
++github.com/jsimonetti/rtnetlink v1.4.2/go.mod h1:92s6LJdE+1iOrw+F2/RO7LYI2Qd8pPpFNNUYW06gcoM=
++github.com/kamstrup/intmap v0.5.2 h1:qnwBm1mh4XAnW9W9Ue9tZtTff8pS6+s6iKF6JRIV2Dk=
++github.com/kamstrup/intmap v0.5.2/go.mod h1:gWUVWHKzWj8xpJVFf5GC0O26bWmv3GqdnIX/LMT6Aq4=
++github.com/kballard/go-shellquote v0.0.0-20180428030007-95032a82bc51 h1:Z9n2FFNUXsshfwJMBgNA0RU6/i7WVaAegv3PtuIHPMs=
++github.com/kballard/go-shellquote v0.0.0-20180428030007-95032a82bc51/go.mod h1:CzGEWj7cYgsdH8dAjBGEr58BoE7ScuLd+fwFZ44+/x8=
++github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
++github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
++github.com/kortschak/wol v0.0.0-20200729010619-da482cc4850a h1:+RR6SqnTkDLWyICxS1xpjCi/3dhyV+TgZwA6Ww3KncQ=
++github.com/kortschak/wol v0.0.0-20200729010619-da482cc4850a/go.mod h1:YTtCCM3ryyfiu4F7t8HQ1mxvp1UBdWM2r6Xa+nGWvDk=
++github.com/kr/fs v0.1.0 h1:Jskdu9ieNAYnjxsi0LbQp1ulIKZV1LAFgK1tWhpZgl8=
++github.com/kr/fs v0.1.0/go.mod h1:FFnZGqtBN9Gxj7eW1uZ42v5BccTP0vu6NEaFoC2HwRg=
++github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
++github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
++github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
++github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
++github.com/mdlayher/genetlink v1.4.0 h1:f/Xs7Y2T+GyX9b3dbiUhnLE9InGs5F9RxJ2JwBMl71o=
++github.com/mdlayher/genetlink v1.4.0/go.mod h1:d1hrKr8fwZU2JkcAtQUAzeTrI7nbgQSl+5k1cC0biSA=
++github.com/mdlayher/netlink v1.11.2 h1:HKh2jqe+omdSWcQ88nrT7INE61B0NXfiSPFdgL4YbNI=
++github.com/mdlayher/netlink v1.11.2/go.mod h1:uT2Yc/QLaZubzDpZIBi9d4GoeLwtp3x1AMeqSRrK2sA=
++github.com/mdlayher/sdnotify v1.0.0 h1:Ma9XeLVN/l0qpyx1tNeMSeTjCPH6NtuD6/N9XdTlQ3c=
++github.com/mdlayher/sdnotify v1.0.0/go.mod h1:HQUmpM4XgYkhDLtd+Uad8ZFK1T9D5+pNxnXQjCeJlGE=
++github.com/mdlayher/socket v0.7.0 h1:qVREPVwtUMg17pwvveQxpurq0PVisMxi3FGgpsorMYQ=
++github.com/mdlayher/socket v0.7.0/go.mod h1:f7iKql2EK/rfsWYDKofKjk2Ig7I+6HQWdMIdn1tO4A4=
++github.com/miekg/dns v1.1.73 h1:uhT8nJxmTrPJYClxVxTCX+CVn6qnzSiybRk72Z6DgrE=
++github.com/miekg/dns v1.1.73/go.mod h1:RW2Obtfd5NZHvOFe3zYG0W8koWOQtAzyHaLo8vASBuQ=
++github.com/mitchellh/go-ps v1.0.0 h1:i6ampVEEF4wQFF+bkYfwYgY+F/uYJDktmvLPf7qIgjc=
++github.com/mitchellh/go-ps v1.0.0/go.mod h1:J4lOc8z8yJs6vUwklHw2XEIiT4z4C40KtWVN3nvg8Pg=
++github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
++github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
++github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 h1:zYyBkD/k9seD2A7fsi6Oo2LfFZAehjjQMERAvZLEDnQ=
++github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646/go.mod h1:jpp1/29i3P1S/RLdc7JQKbRpFeM1dOBd8T9ki5s+AY8=
++github.com/pierrec/lz4/v4 v4.1.26 h1:GrpZw1gZttORinvzBdXPUXATeqlJjqUG/D87TKMnhjY=
++github.com/pierrec/lz4/v4 v4.1.26/go.mod h1:EoQMVJgeeEOMsCqCzqFm2O0cJvljX2nGZjcRIPL34O4=
++github.com/pires/go-proxyproto v0.15.0 h1:dTshmNbFm/D+0+sbrxUuddPOZ5Y0B7c5NhtsBkm6LqI=
++github.com/pires/go-proxyproto v0.15.0/go.mod h1:OXsCrKwrK2tXS9YrI5tkHx5xaQlO8FH3lFW76orFh24=
++github.com/pkg/sftp v1.13.11 h1:0N92SLTB8JqASJB14ZLHHzFnBV8mG9zw4K7jghEFWuE=
++github.com/pkg/sftp v1.13.11/go.mod h1:uNkH9roSXglNJqM+glJJi+TQXQUm0fXFWqCFmT8hsN0=
++github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=
++github.com/prometheus/client_model v0.6.3/go.mod h1:gpN5P9S7Rr6Yr92PiQ+Ixvhf6JZEkF1dnxsYL2aPBEM=
++github.com/prometheus/common v0.71.0 h1:9KDAKb7Mj3HEVKyFCK6Dc/HIwlBzZIN2l7/lrHl3KK8=
++github.com/prometheus/common v0.71.0/go.mod h1:CLJ5H8TEsGX8bl31BdMkfhIZ+QmZ9tBPPotUxUbfcmk=
++github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
++github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
++github.com/safchain/ethtool v0.7.0 h1:rlJzfDetsVvT61uz8x1YIcFn12akMfuPulHtZjtb7Is=
++github.com/safchain/ethtool v0.7.0/go.mod h1:MenQKEjXdfkjD3mp2QdCk8B/hwvkrlOTm/FD4gTpFxQ=
++github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
++github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
++github.com/studio-b12/gowebdav v0.13.0 h1:OcwSg6IQHOFNdYHn3bPOHwSE8looG8N56Y5xTT1asqQ=
++github.com/studio-b12/gowebdav v0.13.0/go.mod h1:bHA7t77X/QFExdeAnDzK6vKM34kEZAcE1OX4MfiwjkE=
++github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d h1:JcGKBZAL7ePLwOhUdN8qGQZlP5GueEiIZwY7R62pejE=
++github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d/go.mod h1:XrBNfAFN+pwoWuksbFS9Ccxnopa15zJGgXRFN90l3K4=
++github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a h1:LQfS++EBVN2Bk9/FbFjJmdP/CsebU0OupOX58tO4p04=
++github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a/go.mod h1:wn16Km1EZOX4UEAyaZa3dBwfFGOJ7neck40NcwosJUw=
++github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55 h1:Gzfnfk2TWrk8Jj4P4c1a3CtQyMaTVCznlkLZI++hok4=
++github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55/go.mod h1:4k4QO+dQ3R5FofL+SanAUZe+/QfeK0+OIuwDIRu2vSg=
++github.com/tailscale/golang-x-crypto v0.0.0-20260720160339-c86ca1284b96 h1:m9EAsCu/afUkg9YkknXaRqMPl/omkUNRol5yB7hbG0Y=
++github.com/tailscale/golang-x-crypto v0.0.0-20260720160339-c86ca1284b96/go.mod h1:NC3xRCu4UR+m4n6ix8b6oLLbHa820Y0StbOQEdWTDo0=
++github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f h1:9hiVElpCmKzsBKQHkBqZ8LGzt82iLfM8egxr4sew+Ys=
++github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f/go.mod h1:8/zr1Tv0+cKpVtGCEB/7YfRXr2TszsMxMXLaT8YuBgU=
++github.com/tailscale/netlink v1.1.1-0.20240822203006-4d49adab4de7 h1:uFsXVBE9Qr4ZoF094vE6iYTLDl0qCiKzYXlL6UeWObU=
++github.com/tailscale/netlink v1.1.1-0.20240822203006-4d49adab4de7/go.mod h1:NzVQi3Mleb+qzq8VmcWpSkcSYxXIg0DkI6XDzpVkhJ0=
++github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc h1:24heQPtnFR+yfntqhI3oAu9i27nEojcQ4NuBQOo5ZFA=
++github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc/go.mod h1:f93CXfllFsO9ZQVq+Zocb1Gp4G5Fz0b0rXHLOzt/Djc=
++github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea h1:ah5jt6ZnxMvNclt6kBBoLcMpLLjMA44PTsnov2y7gpU=
++github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea/go.mod h1:agQPE6y6ldqCOui2gkIh7ZMztTkIQKH049tv8siLuNQ=
++github.com/tailscale/wf v0.0.0-20240214030419-6fbb0a674ee6 h1:l10Gi6w9jxvinoiq15g8OToDdASBni4CyJOdHY1Hr8M=
++github.com/tailscale/wf v0.0.0-20240214030419-6fbb0a674ee6/go.mod h1:ZXRML051h7o4OcI0d3AaILDIad/Xw0IkXaHM17dic1Y=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 h1:+09PwX5hiw7SSqiZfQ186I4e/UGLeml0ocuyd1F84xQ=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
++github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e h1:zOGKqN5D5hHhiYUp091JqK7DPCqSARyUfduhGUY8Bek=
++github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e/go.mod h1:orPd6JZXXRyuDusYilywte7k094d7dycXXU5YnWsrwg=
++github.com/tc-hib/winres v0.3.1 h1:CwRjEGrKdbi5CvZ4ID+iyVhgyfatxFoizjPhzez9Io4=
++github.com/tc-hib/winres v0.3.1/go.mod h1:C/JaNhH3KBvhNKVbvdlDWkbMDO9H4fKKDaN7/07SSuk=
++github.com/u-root/gobusybox/src v0.0.0-20250101170133-2e884e4509c7 h1:dtiVT4SeBUc/vHtwI2HjDZN+FCKTstQBxugIxJEGo9g=
++github.com/u-root/gobusybox/src v0.0.0-20250101170133-2e884e4509c7/go.mod h1:PW3wGFCHjdHxAhra5FKvcARbCGqGfentYuPKmuhv8DY=
++github.com/u-root/u-root v0.16.0 h1:wY40O83MBVks97+Is0WlFlOPSwKQMIrWP9R1IsrExg8=
++github.com/u-root/u-root v0.16.0/go.mod h1:yL/XdSSW27PdGLgUh4MNRBy54mKM+TBLzpwiB4nwj90=
++github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701 h1:pyC9PaHYZFgEKFdlp3G8RaCKgVpHZnecvArXvPXcFkM=
++github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701/go.mod h1:P3a5rG4X7tI17Nn3aOIAYr5HbIMukwXG0urG0WuL8OA=
++github.com/vishvananda/netns v0.0.0-20200728191858-db3c7e526aae/go.mod h1:DD4vA1DwXk04H54A1oHXtwZmA0grkVMdPxx/VGLCah0=
++github.com/vishvananda/netns v0.0.5 h1:DfiHV+j8bA32MFM7bfEunvT8IAqQ/NzSJHtcmW5zdEY=
++github.com/vishvananda/netns v0.0.5/go.mod h1:SpkAiCQRtJ6TvvxPnOSyH3BMl6unz3xZlaprSwhNNJM=
++github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
++github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
++go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
++go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
++go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
++go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
++go4.org/mem v0.0.0-20240501181205-ae6ca9944745 h1:Tl++JLUCe4sxGu8cTpDzRLd3tN7US4hOxG5YpKCzkek=
++go4.org/mem v0.0.0-20240501181205-ae6ca9944745/go.mod h1:reUoABIJ9ikfM5sgtSF3Wushcza7+WeD01VB9Lirh3g=
++go4.org/netipx v0.0.0-20260823151212-3075585bcbeb h1:XBM4hvfwGAttkkiTIFfeigdfcL1xIfdKXqFdgiHGtDs=
++go4.org/netipx v0.0.0-20260823151212-3075585bcbeb/go.mod h1:PLyyIXexvUFg3Owu6p/WfdlivPbZJsZdgWZlrGope/Y=
++golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
++golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
++golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba h1:Ck8QetSgk912qxWLMCKxd0in+aiyBQyDSMae6e/xmpU=
++golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba/go.mod h1:50RgIsmK7OwqzTTeqcSXQW8SswW0o8fRcDxmqGluJ8E=
++golang.org/x/exp/typeparams v0.0.0-20260811152304-ee035b5b010f h1:+lI8cDJ4uceLipg2f1ODay7fEuLkk0BIHXd6PB8icxo=
++golang.org/x/exp/typeparams v0.0.0-20260811152304-ee035b5b010f/go.mod h1:PqrXSW65cXDZH0k4IeUbhmg/bcAZDbzNz3byBpKCsXo=
++golang.org/x/image v0.46.0 h1:b1+oYj0Jbp6K5MDT4i4/eZpYlk3V8SJhhDKh6LBHAyQ=
++golang.org/x/image v0.46.0/go.mod h1:3B3W05VGVQyuXucLINLjXKrqISASfi4Xj+iCVkLMwew=
++golang.org/x/mod v0.43.0 h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=
++golang.org/x/mod v0.43.0/go.mod h1:4ec1JnuyBz5+FIVhg86UsA39YG8BpnrZdJYSNHmGzHY=
++golang.org/x/net v0.62.0 h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=
++golang.org/x/net v0.62.0/go.mod h1:WgDCOTH8iwtB66T4/GfI94AHo/hhdb7Hah9NDseQfiI=
++golang.org/x/oauth2 v0.37.0 h1:JUlcxA8oAtauLfiH8FX2/FkAWHAdi0QtGCGc+hofE98=
++golang.org/x/oauth2 v0.37.0/go.mod h1:IxwZNxUULJmpBFf9K/9NTMSIfZZuvuTy1gGxhigP/58=
++golang.org/x/sync v0.0.0-20210220032951-036812b2e83c/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
++golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
++golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
++golang.org/x/sys v0.0.0-20200217220822-9197077df867/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20200728102440-3e129f6d46b1/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20220615213510-4f61da869c0c/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
++golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
++golang.org/x/term v0.48.0 h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=
++golang.org/x/term v0.48.0/go.mod h1:BRDLHCZr2SUjIeBHHpRyQeC9xzSAVbzY2rvKgafnHf4=
++golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
++golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=
++golang.org/x/time v0.16.0 h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=
++golang.org/x/time v0.16.0/go.mod h1:rVKOqvZeKvrDKTQiAHJ7wmwP0RzleSphoEA9RcdLA0s=
++golang.org/x/tools v0.52.0 h1:ryxg4U63oaUYk7uOLTF37n43f4qgtGvqV4Ioit1BaEs=
++golang.org/x/tools v0.52.0/go.mod h1:ItcP5UNaVGG+Yc4eIYmaFLNJ4soEopkx5Y2d4lcEurs=
++golang.org/x/tools/go/expect v0.1.1-deprecated h1:jpBZDwmgPhXsKZC6WhL20P4b/wmnpsEAGHaNy0n/rJM=
++golang.org/x/tools/go/expect v0.1.1-deprecated/go.mod h1:eihoPOH+FgIqa3FpoTwguz/bVUSGBlGQU67vpBeOrBY=
++golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeunTOisW56dUokqW/FOteYJJ/yg=
++golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
++golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446 h1:cqHQ3AycTHvM2R7ikgyX57D+XvtcSnGylsLkOVhta/w=
++golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446/go.mod h1:rpwXGsirqLqN2L0JDJQlwOboGHmptD5ZD6T2VmcqhTw=
++golang.zx2c4.com/wireguard/windows v1.0.1 h1:eOxiDVbywPC+ZQqvdCK7x+ZwWXKbYv50TtH8ysFIbw8=
++golang.zx2c4.com/wireguard/windows v1.0.1/go.mod h1:+fbT3FFdX4zzYDLwJh5+HPEcNN/3HyNdzhNSVsQM+zs=
++google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=
++google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
++gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e h1:C8oki8tmVQV5lF7v9bLrdxu4q5Q1tpybmOtQNUmRiHQ=
++gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e/go.mod h1:AGCFHJ8yer01MsPbOE1JJtEOoLx79kr4ranU2wAm67k=
++honnef.co/go/tools v0.8.1 h1:+JKf3xJ1ni4CwrhVg4/pqsfPGP6vNAXcKbMXJodYx3w=
++honnef.co/go/tools v0.8.1/go.mod h1:XA+OnlRA9EDh/ukGvXMNSZNKGwFQJ+5dER0ioUkOxks=
++howett.net/plist v1.0.0 h1:7CrbWYbPPO/PyNy38b2EB/+gYbjCe2DXBxgtOOZbSQM=
++howett.net/plist v1.0.0/go.mod h1:lqaXoTrLY4hg8tnEzNru53gicrbv7rrk+2xJA/7hw9g=
++software.sslmate.com/src/go-pkcs12 v0.7.3 h1:JBQD3FDqYjTeyDAeZQklj2ar88ykBLtALloPJHyAauU=
++software.sslmate.com/src/go-pkcs12 v0.7.3/go.mod h1:Qiz0EyvDRJjjxGyUQa2cCNZn/wMyzrRJ/qcDXOQazLI=
++tailscale.com v1.106.8 h1:bb6JzjVaZep7yubUtNWRtkZuuTHkznY0Q6L5qxzbhp8=
++tailscale.com v1.106.8/go.mod h1:08g+sbSF/Fp0Ax7W+vbaiuGBdoy9U8V+9v3ipvgUodU=
+diff --git a/mobile/modules/orca-tailscale/native/jni_android.c b/mobile/modules/orca-tailscale/native/jni_android.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6125d929e78db14ba144a736f25cd363a8bfa384
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/jni_android.c
+@@ -0,0 +1,67 @@
++#include <jni.h>
++#include <stdlib.h>
++#include "_cgo_export.h"
++
++#define JNI_METHOD(name) Java_expo_modules_orcatailnet_TailnetNative_##name
++
++static jbyteArray to_array(JNIEnv *env, orca_bytes bytes) {
++    jbyteArray array = (*env)->NewByteArray(env, bytes.size);
++    if (array != NULL && bytes.size > 0) {
++        (*env)->SetByteArrayRegion(env, array, 0, bytes.size, bytes.data);
++    }
++    free(bytes.data);
++    return array;
++}
++
++JNIEXPORT void JNICALL JNI_METHOD(network)(JNIEnv *env, jobject self, jbyteArray data) {
++    jbyte *raw = (*env)->GetByteArrayElements(env, data, NULL);
++    if (raw == NULL) return;
++    orca_network(raw, (*env)->GetArrayLength(env, data));
++    (*env)->ReleaseByteArrayElements(env, data, raw, JNI_ABORT);
++}
++
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(status)(JNIEnv *env, jobject self, jstring dir) {
++    const char *dir_utf8 = (*env)->GetStringUTFChars(env, dir, NULL);
++    if (dir_utf8 == NULL) return NULL;
++    orca_bytes result = orca_status((char *)dir_utf8);
++    (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
++    return to_array(env, result);
++}
++
++JNIEXPORT void JNICALL JNI_METHOD(create)(JNIEnv *env, jobject self, jint id) {
++    orca_create(id);
++}
++
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(open)(JNIEnv *env, jobject self, jint id, jstring dir, jstring endpoint) {
++    const char *dir_utf8 = (*env)->GetStringUTFChars(env, dir, NULL);
++    if (dir_utf8 == NULL) return NULL;
++    const char *endpoint_utf8 = (*env)->GetStringUTFChars(env, endpoint, NULL);
++    if (endpoint_utf8 == NULL) {
++        (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
++        return NULL;
++    }
++    orca_bytes result = orca_open(id, (char *)dir_utf8, (char *)endpoint_utf8);
++    (*env)->ReleaseStringUTFChars(env, endpoint, endpoint_utf8);
++    (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
++    return to_array(env, result);
++}
++
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(read)(JNIEnv *env, jobject self, jint id) {
++    return to_array(env, orca_read(id));
++}
++
++JNIEXPORT jboolean JNICALL JNI_METHOD(write)(JNIEnv *env, jobject self, jint id, jint kind, jbyteArray data) {
++    jbyte *raw = (*env)->GetByteArrayElements(env, data, NULL);
++    if (raw == NULL) return JNI_FALSE;
++    int success = orca_write(id, kind, raw, (*env)->GetArrayLength(env, data));
++    (*env)->ReleaseByteArrayElements(env, data, raw, JNI_ABORT);
++    return success ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(path)(JNIEnv *env, jobject self, jint id) {
++    return to_array(env, orca_path(id));
++}
++
++JNIEXPORT void JNICALL JNI_METHOD(close)(JNIEnv *env, jobject self, jint id) {
++    orca_close(id);
++}
+diff --git a/mobile/modules/orca-tailscale/native/tailnet.go b/mobile/modules/orca-tailscale/native/tailnet.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ca76a44e360be75520bc95dd95baf9894413bc
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/tailnet.go
+@@ -0,0 +1,231 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/coder/websocket"
++	"tailscale.com/ipn/ipnstate"
++	"tailscale.com/net/tsaddr"
++	"tailscale.com/tsnet"
++	"tailscale.com/wgengine/netstack"
++)
++
++const maxFrameBytes = 100 * 1024 * 1024
++
++var (
++	nodeOnce sync.Once
++	node     *tsnet.Server
++	nodeErr  error
++)
++
++func startNode(dir string) (*tsnet.Server, error) {
++	nodeOnce.Do(func() {
++		if nodeErr = os.MkdirAll(dir, 0700); nodeErr != nil {
++			return
++		}
++		server := &tsnet.Server{Dir: dir, Hostname: "orca-android", UserLogf: func(string, ...any) {}}
++		nodeErr = server.Start()
++		if nodeErr == nil {
++			node = server
++		}
++	})
++	return node, nodeErr
++}
++
++func findPeer(status *ipnstate.Status, host string) (*ipnstate.PeerStatus, netip.Addr) {
++	ip, _ := netip.ParseAddr(host)
++	for _, peer := range status.Peer {
++		matchName := !ip.IsValid() && strings.EqualFold(strings.TrimSuffix(peer.DNSName, "."), strings.TrimSuffix(host, "."))
++		for _, addr := range peer.TailscaleIPs {
++			if tsaddr.IsTailscaleIP(addr) && (addr == ip || matchName) {
++				return peer, addr
++			}
++		}
++	}
++	return nil, netip.Addr{}
++}
++
++func peerPath(peer *ipnstate.PeerStatus) string {
++	switch {
++	case peer == nil || !peer.Active:
++		return "unknown"
++	case peer.CurAddr != "":
++		return "udp-direct"
++	case peer.PeerRelay != "":
++		return "peer-relay"
++	case peer.Relay != "":
++		return "derp"
++	default:
++		return "unknown"
++	}
++}
++
++type session struct {
++	ctx    context.Context
++	cancel context.CancelFunc
++	mu     sync.Mutex
++	ws     *websocket.Conn
++	peer   netip.Addr
++	server *tsnet.Server
++}
++
++func (s *session) open(server *tsnet.Server, endpoint string) string {
++	target, err := url.Parse(endpoint)
++	if err != nil || target.Hostname() == "" || target.User != nil ||
++		(target.Scheme != "ws" && target.Scheme != "wss") {
++		return "Invalid Tailscale WebSocket endpoint"
++	}
++	port := target.Port()
++	if port == "" {
++		port = "80"
++		if target.Scheme == "wss" {
++			port = "443"
++		}
++	}
++	portNumber, err := strconv.ParseUint(port, 10, 16)
++	if err != nil || portNumber == 0 {
++		return "Invalid Tailscale WebSocket port"
++	}
++	ctx, cancel := context.WithTimeout(s.ctx, 11*time.Second)
++	defer cancel()
++	client, err := server.LocalClient()
++	if err != nil {
++		return "Could not read Tailscale node state"
++	}
++	status, err := client.Status(ctx)
++	for err == nil && (status.BackendState == "Starting" || status.BackendState == "NoState") {
++		select {
++		case <-ctx.Done():
++			return "Tailscale node startup timed out"
++		case <-time.After(250 * time.Millisecond):
++		}
++		status, err = client.Status(ctx)
++	}
++	if err != nil {
++		return "Could not read Tailscale node state"
++	}
++	if status.BackendState != "Running" {
++		return "Tailscale node is not connected. Check its sign-in in Edit computer."
++	}
++
++	_, ip := findPeer(status, target.Hostname())
++	if !ip.IsValid() {
++		return "This endpoint does not match a peer in the built-in node's tailnet"
++	}
++	destination := netip.AddrPortFrom(ip, uint16(portNumber))
++	v4, v6 := server.TailscaleIPs()
++	source := v4
++	if ip.Is6() {
++		source = v6
++	}
++	stack := server.Sys().Netstack.Get().(*netstack.Impl)
++	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		// Dial the selected peer through tsnet's stack even if the peer disappears mid-dial.
++		conn, err := stack.DialContextTCPWithBind(ctx, source, destination)
++		if err != nil {
++			return nil, err
++		}
++		return conn, nil
++	}}
++	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
++		HTTPClient: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		}},
++	})
++	if err != nil {
++		return "Tailscale WebSocket connection failed"
++	}
++	ws.SetReadLimit(maxFrameBytes)
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.ctx.Err() != nil {
++		ws.CloseNow()
++		return "Connection closed"
++	}
++	s.ws, s.peer, s.server = ws, ip, server
++	return ""
++}
++
++func (s *session) socket() *websocket.Conn {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.ws
++}
++
++func (s *session) close() {
++	s.cancel()
++	if ws := s.socket(); ws != nil {
++		ws.CloseNow()
++	}
++}
++
++func (s *session) path() string {
++	s.mu.Lock()
++	server, ip := s.server, s.peer
++	s.mu.Unlock()
++	if server == nil {
++		return "unknown"
++	}
++	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
++	defer cancel()
++	client, err := server.LocalClient()
++	if err != nil {
++		return "unknown"
++	}
++	status, err := client.Status(ctx)
++	if err != nil || status.BackendState != "Running" {
++		return "unknown"
++	}
++	peer, _ := findPeer(status, ip.String())
++	return peerPath(peer)
++}
++
++func (s *session) read() []byte {
++	ws := s.socket()
++	if ws == nil {
++		return nil
++	}
++	kind, reader, err := ws.Reader(s.ctx)
++	if err != nil {
++		return closeFrame(err)
++	}
++	var frame bytes.Buffer
++	frame.WriteByte(byte(kind))
++	if _, err = io.Copy(&frame, reader); err != nil {
++		return closeFrame(err)
++	}
++	return frame.Bytes()
++}
++
++func closeFrame(err error) []byte {
++	code := websocket.CloseStatus(err)
++	if code == -1 {
++		code = 1006
++	}
++	return []byte{0, byte(code >> 8), byte(code)}
++}
++
++func (s *session) write(kind int, data []byte) bool {
++	ws := s.socket()
++	if ws == nil || (kind != int(websocket.MessageText) && kind != int(websocket.MessageBinary)) {
++		return false
++	}
++	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
++	defer cancel()
++	return ws.Write(ctx, websocket.MessageType(kind), data) == nil
++}
++
++var sessions sync.Map
++
++func main() {}
+diff --git a/mobile/modules/orca-tailscale/native/tailnet_test.go b/mobile/modules/orca-tailscale/native/tailnet_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d89dffd235bf30bffa1553dd8204a76d9207eeae
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/native/tailnet_test.go
+@@ -0,0 +1,125 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/coder/websocket"
++	"tailscale.com/ipn/ipnstate"
++	"tailscale.com/net/netns"
++	"tailscale.com/tailcfg"
++	"tailscale.com/tsnet"
++	"tailscale.com/tstest/integration"
++	"tailscale.com/tstest/integration/testcontrol"
++	"tailscale.com/types/logger"
++)
++
++func TestTailnetWebSocketFrames(t *testing.T) {
++	netns.SetEnabled(false)
++	t.Cleanup(func() { netns.SetEnabled(true) })
++	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
++	defer cancel()
++	control := &testcontrol.Server{
++		DERPMap:        integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
++		DNSConfig:      &tailcfg.DNSConfig{Proxied: true},
++		MagicDNSDomain: "tail-scale.ts.net",
++	}
++	control.HTTPTestServer = httptest.NewServer(control)
++	t.Cleanup(control.HTTPTestServer.Close)
++
++	start := func(name string) *tsnet.Server {
++		t.Helper()
++		server := &tsnet.Server{Dir: t.TempDir(), Hostname: name, ControlURL: control.HTTPTestServer.URL, UserLogf: t.Logf}
++		t.Cleanup(func() { server.Close() })
++		if _, err := server.Up(ctx); err != nil {
++			t.Fatal(err)
++		}
++		return server
++	}
++
++	host := start("orca-host")
++	node := start("orca-android")
++	listener, err := host.Listen("tcp", ":6768")
++	if err != nil {
++		t.Fatal(err)
++	}
++	echo := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.RequestURI() != "/rpc?test=1" || r.Host != "orca-host.tail-scale.ts.net:6768" {
++			t.Error("WebSocket lost its request URI or Host header")
++			return
++		}
++		ws, err := websocket.Accept(w, r, nil)
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		defer ws.CloseNow()
++		for range 2 {
++			kind, data, err := ws.Read(ctx)
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			if err := ws.Write(ctx, kind, data); err != nil {
++				t.Error(err)
++				return
++			}
++		}
++		ws.Close(4001, "test close")
++	})}
++	go echo.Serve(listener)
++	t.Cleanup(func() { echo.Close() })
++
++	sessionCtx, sessionCancel := context.WithCancel(ctx)
++	s := &session{ctx: sessionCtx, cancel: sessionCancel}
++	defer s.close()
++	if err := s.open(node, "ws://127.0.0.1:6768/rpc?test=1"); err == "" {
++		t.Fatal("allowed an endpoint outside the tailnet")
++	}
++	if err := s.open(node, "ws://orca-host.tail-scale.ts.net:6768/rpc?test=1"); err != "" {
++		t.Fatal(err)
++	}
++	for _, frame := range [][]byte{
++		append([]byte{1}, []byte("Orca 中文 🐋")...),
++		{2, 0, 255, 1, 192},
++	} {
++		if !s.write(int(frame[0]), frame[1:]) {
++			t.Fatal("WebSocket write failed")
++		}
++		if got := s.read(); !bytes.Equal(got, frame) {
++			t.Fatalf("echo frame = %v, want %v", got, frame)
++		}
++	}
++	if got := s.read(); !bytes.Equal(got, []byte{0, 15, 161}) {
++		t.Fatalf("expected upstream WebSocket close code 4001, got %v", got)
++	}
++	v4, _ := host.TailscaleIPs()
++	if s.peer != v4 {
++		t.Fatalf("peer = %s, want %s", s.peer, v4)
++	}
++}
++
++func TestPeerPath(t *testing.T) {
++	peer := &ipnstate.PeerStatus{Relay: "test", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
++	for _, state := range []struct {
++		active    bool
++		udp       string
++		peerRelay string
++		want      string
++	}{
++		{false, "", "", "unknown"},
++		{true, "", "", "derp"},
++		{true, "", "relay", "peer-relay"},
++		{true, "192.0.2.2:12345", "", "udp-direct"},
++	} {
++		peer.Active, peer.CurAddr, peer.PeerRelay = state.active, state.udp, state.peerRelay
++		if got := peerPath(peer); got != state.want {
++			t.Errorf("peer path = %s, want %s", got, state.want)
++		}
++	}
++}
+diff --git a/mobile/modules/orca-tailscale/package.json b/mobile/modules/orca-tailscale/package.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..4282fad195dc23108f2ebc4a362b5b6158042e7e
+--- /dev/null
++++ b/mobile/modules/orca-tailscale/package.json
+@@ -0,0 +1,5 @@
++{
++  "name": "orca-tailscale",
++  "version": "1.0.0",
++  "private": true
++}
+diff --git a/mobile/scripts/build-tailscale-apk.sh b/mobile/scripts/build-tailscale-apk.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dbeae31801fcbe9cbe7bf5344c61bc82ef36cb3
+--- /dev/null
++++ b/mobile/scripts/build-tailscale-apk.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++cd "$(dirname "$0")/.."
++workspace=$(realpath ../..)
++sdk="${ANDROID_HOME:?Run this script with the workspace .workspace/run-isolated wrapper}"
++signing="$workspace/.workspace/android/signing"
++output="$workspace/artifacts"
++abi=arm64-v8a,x86_64
++
++export CI=1 EXPO_OFFLINE=1 ORCA_BACKGROUND_LAUNCH=1
++export ORCA_ANDROID_REQUIRE_RELEASE_SIGNING=true
++export ORCA_ANDROID_KEY_ALIAS=orca-tailscale
++export ORCA_ANDROID_KEYSTORE_PATH="$signing/orca-tailscale.p12"
++
++umask 077
++mkdir -p "$signing"
++if [[ ! -f "$ORCA_ANDROID_KEYSTORE_PATH" ]]; then
++  if [[ ! -f "$signing/password" ]]; then
++    openssl rand -hex 32 > "$signing/password"
++  fi
++  keytool -genkeypair -keystore "$ORCA_ANDROID_KEYSTORE_PATH" \
++    -storetype PKCS12 -storepass:file "$signing/password" \
++    -alias "$ORCA_ANDROID_KEY_ALIAS" -keyalg RSA -keysize 3072 -validity 10000 \
++    -dname 'CN=Orca Tailscale Local Android'
++fi
++export ORCA_ANDROID_KEYSTORE_PASSWORD="$(cat "$signing/password")"
++export ORCA_ANDROID_KEY_PASSWORD="$ORCA_ANDROID_KEYSTORE_PASSWORD"
++umask 022
++
++pnpm install --frozen-lockfile --config.enable-global-virtual-store=false
++pnpm exec expo prebuild --platform android --no-install --clean
++(
++  cd android
++  ./gradlew :app:assembleRelease "-PreactNativeArchitectures=$abi" --max-workers=6 --console=plain \
++    '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8'
++)
++
++version=$(node -p 'require("./app.json").expo.version')
++apk="orca-tailscale-$version.apk"
++built_apk="android/app/build/outputs/apk/release/app-release.apk"
++"$sdk/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$built_apk"
++mkdir -p "$output"
++install -m 644 "$built_apk" "$output/$apk"
++(cd "$output" && sha256sum "$apk" > "$apk.sha256")
++printf 'APK %s/%s\n' "$output" "$apk"
+diff --git a/mobile/src/app-update/app-update-runtime.ts b/mobile/src/app-update/app-update-runtime.ts
+index 3b56df16375c4956e3f023e4f016aa2fd708a751..f0c76e739da9756cdd57100035201f6fc7ba3796 100644
+--- a/mobile/src/app-update/app-update-runtime.ts
++++ b/mobile/src/app-update/app-update-runtime.ts
+@@ -31,7 +31,11 @@ export const isGooglePlayInstall =
+ /** The channel that installed this binary. */
+ function resolveAppUpdateSource(): AppUpdateSource | null {
+   if (Platform.OS === 'android') {
+-    if (isGooglePlayInstall) {
++    // The standalone package is updated with its own locally signed APK.
++    if (
++      isGooglePlayInstall ||
++      Constants.expoConfig?.android?.package === 'dev.orca.app.tailscale'
++    ) {
+       return null
+     }
+     return createGithubReleaseUpdateSource(
+diff --git a/mobile/src/host-catalog/host-metadata-store.ts b/mobile/src/host-catalog/host-metadata-store.ts
+index 63d17a68be8ecd1a2177b7ca8d00abd982e1b357..4a263ac4c8ba39404f43a8341217f65b342ab4b1 100644
+--- a/mobile/src/host-catalog/host-metadata-store.ts
++++ b/mobile/src/host-catalog/host-metadata-store.ts
+@@ -47,6 +47,7 @@ export function toStoredHostProfile(host: HostProfile): StoredHostProfile {
+     lastKnownHostMachine,
+     lastKnownInstallationId,
+     endpoint,
++    builtInTailscale,
+     publicKeyB64,
+     lastConnected,
+     openedBy
+@@ -60,6 +61,7 @@ export function toStoredHostProfile(host: HostProfile): StoredHostProfile {
+     ...(lastKnownHostMachine !== undefined ? { lastKnownHostMachine } : {}),
+     ...(lastKnownInstallationId !== undefined ? { lastKnownInstallationId } : {}),
+     endpoint,
++    ...(builtInTailscale !== undefined ? { builtInTailscale } : {}),
+     publicKeyB64,
+     lastConnected,
+     ...(openedBy !== undefined ? { openedBy } : {})
+diff --git a/mobile/src/host-catalog/host-profile.ts b/mobile/src/host-catalog/host-profile.ts
+index 9b50557f2737875d14693764d7fc92366d71a8c6..fd49effd3cf82e7f4bc5cfcadd4b96b3cbe6ef65 100644
+--- a/mobile/src/host-catalog/host-profile.ts
++++ b/mobile/src/host-catalog/host-profile.ts
+@@ -21,6 +21,7 @@ export type HostProfile = {
+   // Last verified store identity from status.get, retained offline across restarts.
+   lastKnownInstallationId?: string
+   endpoint: string
++  builtInTailscale?: boolean
+   /**
+    * Who chose `endpoint`: 'host' once the desktop lists it as one of its own addresses, so it may follow
+    * the desktop when that address goes away; 'manual' after Edit Host, never rewritten. Absent means not
+@@ -69,6 +70,7 @@ export const HostProfileSchema = z.object({
+   name: z.string().min(1),
+   ...hostNameIdentityFields,
+   endpoint: z.string().min(1),
++  builtInTailscale: z.boolean().optional().catch(undefined),
+   directEndpointOrigin: directEndpointOriginField,
+   deviceToken: z.string().min(1),
+   publicKeyB64: z.string().min(1),
+@@ -83,6 +85,7 @@ export const StoredHostProfileSchema = z.object({
+   name: z.string().min(1),
+   ...hostNameIdentityFields,
+   endpoint: z.string().min(1),
++  builtInTailscale: z.boolean().optional().catch(undefined),
+   directEndpointOrigin: directEndpointOriginField,
+   publicKeyB64: z.string().min(1),
+   lastConnected: z.number().finite(),
+diff --git a/mobile/src/host-catalog/host-store.ts b/mobile/src/host-catalog/host-store.ts
+index 63d8108c358c100d0fae17a91c20002093736eef..ffa981caffde91e7eb5dac97507cd81e0e00f1dc 100644
+--- a/mobile/src/host-catalog/host-store.ts
++++ b/mobile/src/host-catalog/host-store.ts
+@@ -294,7 +294,7 @@ export async function retryPendingHostCredentialCleanup(): Promise<{
+ // Commit name/endpoint atomically; personalName:null clears the phone override in favor of the reported name.
+ export async function updateHostNameAndEndpoint(
+   hostId: string,
+-  updates: { personalName?: string | null; endpoint?: string }
++  updates: { personalName?: string | null; endpoint?: string; builtInTailscale?: boolean }
+ ): Promise<void> {
+   let endpointChanged = false
+   await mutateStoredHosts((hosts) => {
+@@ -315,6 +315,9 @@ export async function updateHostNameAndEndpoint(
+       // A typed endpoint is the user's, even if it matches the saved one; the desktop never rewrites it.
+       updated = { ...current, endpoint: updates.endpoint, directEndpointOrigin: 'manual' }
+     }
++    if (updates.builtInTailscale !== undefined) {
++      updated = { ...updated, builtInTailscale: updates.builtInTailscale }
++    }
+     if (updates.personalName !== undefined) {
+       updated = withPersonalName(updated, updates.personalName, hosts)
+     }
+diff --git a/mobile/src/i18n/locales/en.json b/mobile/src/i18n/locales/en.json
+index 01e0ea99fd2d53fae95e3353c31f7d530c6c6474..094ac861506f90f861275cacdb6cf90ee7f65247 100644
+--- a/mobile/src/i18n/locales/en.json
++++ b/mobile/src/i18n/locales/en.json
+@@ -10666,5 +10666,17 @@
+       "spam": "Comment by {{author}} marked as spam",
+       "hidden": "Hidden comment by {{author}}"
+     }
++  },
++  "tailnet": {
++    "address": "Tailscale address",
++    "addressRequired": "Enter the computer’s Tailscale IP or full MagicDNS name.",
++    "approval": "Approve this device in the Tailscale admin console",
++    "browserError": "Couldn’t open the Tailscale sign-in page.",
++    "builtIn": "Built-in Tailscale",
++    "connected": "Tailnet connected",
++    "needsSignIn": "Tailscale sign-in required",
++    "signIn": "Sign in to Tailscale",
++    "starting": "Connecting to Tailscale…",
++    "unavailable": "Built-in Tailscale is unavailable"
+   }
+ }
+diff --git a/mobile/src/i18n/locales/zh-Hant.json b/mobile/src/i18n/locales/zh-Hant.json
+index f896267374d3029473d78569bb0b25ab39f9fad8..0ae920cd3e505def275316bacee599b24cf3286b 100644
+--- a/mobile/src/i18n/locales/zh-Hant.json
++++ b/mobile/src/i18n/locales/zh-Hant.json
+@@ -10658,5 +10658,17 @@
+       "spam": "{{author}} 的留言已標記為垃圾內容",
+       "hidden": "{{author}} 的隱藏留言"
+     }
++  },
++  "tailnet": {
++    "address": "Tailscale 位址",
++    "addressRequired": "請輸入電腦的 Tailscale IP 或完整 MagicDNS 名稱。",
++    "approval": "請在 Tailscale 管理控制台核准此裝置",
++    "browserError": "無法開啟 Tailscale 登入頁面。",
++    "builtIn": "內建 Tailscale",
++    "connected": "已連線至 tailnet",
++    "needsSignIn": "需要登入 Tailscale",
++    "signIn": "登入 Tailscale",
++    "starting": "正在連線至 Tailscale…",
++    "unavailable": "內建 Tailscale 暫時無法使用"
+   }
+ }
+diff --git a/mobile/src/i18n/locales/zh.json b/mobile/src/i18n/locales/zh.json
+index b816698b6c346ea0a938fdc423739cfac9a69f88..4d233e5595af7f23a3cfa505bfb9b0e0ab256ab2 100644
+--- a/mobile/src/i18n/locales/zh.json
++++ b/mobile/src/i18n/locales/zh.json
+@@ -10666,5 +10666,17 @@
+       "spam": "{{author}} 的评论已被标记为垃圾内容",
+       "hidden": "{{author}} 的已隐藏评论"
+     }
++  },
++  "tailnet": {
++    "address": "Tailscale 地址",
++    "addressRequired": "请输入电脑的 Tailscale IP 或完整 MagicDNS 名称。",
++    "approval": "请在 Tailscale 管理控制台批准此设备",
++    "browserError": "无法打开 Tailscale 登录页面。",
++    "builtIn": "内置 Tailscale",
++    "connected": "已连接 tailnet",
++    "needsSignIn": "需要登录 Tailscale",
++    "signIn": "登录 Tailscale",
++    "starting": "正在连接 Tailscale…",
++    "unavailable": "内置 Tailscale 暂不可用"
+   }
+ }
+diff --git a/mobile/src/pairing/mobile-relay-pairing-journal.ts b/mobile/src/pairing/mobile-relay-pairing-journal.ts
+index 6c53e84d45fe3928650293a892890df4bb510888..517246b4917b14e4800f2065804b9e53b64ba9e4 100644
+--- a/mobile/src/pairing/mobile-relay-pairing-journal.ts
++++ b/mobile/src/pairing/mobile-relay-pairing-journal.ts
+@@ -19,6 +19,7 @@ export const MobileRelayPairingJournalMetadataSchema = z
+         id: z.string().min(1),
+         name: z.string().min(1),
+         endpoint: z.string().min(1),
++        builtInTailscale: z.boolean().optional(),
+         publicKeyB64: z.string().min(1),
+         lastConnected: z.number().int().nonnegative(),
+         openedBy: z.string().optional()
+@@ -68,6 +69,7 @@ export function createMobileRelayPairingJournal(args: {
+   offer: PairingOffer & { relay: PairingRelay }
+   hostId: string
+   hostName: string
++  builtInTailscale?: boolean
+   openedBy?: string
+   now?: number
+   randomBytes?: (length: number) => Uint8Array
+@@ -87,6 +89,7 @@ export function createMobileRelayPairingJournal(args: {
+         id: args.hostId,
+         name: args.hostName,
+         endpoint: args.offer.endpoint,
++        builtInTailscale: args.builtInTailscale,
+         publicKeyB64: args.offer.publicKeyB64,
+         lastConnected: args.now ?? Date.now(),
+         openedBy: args.openedBy
+diff --git a/mobile/src/pairing/pre-profile-pairing-commit.ts b/mobile/src/pairing/pre-profile-pairing-commit.ts
+index 24c143b68cbe37f8c07023f5feb8eedf6bc5ad5f..28e77417e8770ca7820c215ec1951c216392a211 100644
+--- a/mobile/src/pairing/pre-profile-pairing-commit.ts
++++ b/mobile/src/pairing/pre-profile-pairing-commit.ts
+@@ -69,6 +69,7 @@ export async function commitDirectPairingResult(args: {
+   hostName: string
+   openedBy?: string
+   now: number
++  builtInTailscale?: boolean
+   client: PairingCandidateClient
+   status: HostStatusReply | null
+   journalId?: string
+@@ -95,6 +96,7 @@ export async function commitDirectPairingResult(args: {
+   await commitPairedHostWithDeviceKey({
+     host: {
+       ...directHost(args.offer, args.hostId, args.hostName, args.now, args.openedBy),
++      ...(args.builtInTailscale !== undefined ? { builtInTailscale: args.builtInTailscale } : {}),
+       deviceToken
+     },
+     registeredKey,
+diff --git a/mobile/src/pairing/pre-profile-pairing-coordinator.ts b/mobile/src/pairing/pre-profile-pairing-coordinator.ts
+index 7e5450d3035d2fabe00d80724b7489477d45972a..0c164fb358470eccf9a866ad2ffff01a4fd67094 100644
+--- a/mobile/src/pairing/pre-profile-pairing-coordinator.ts
++++ b/mobile/src/pairing/pre-profile-pairing-coordinator.ts
+@@ -180,7 +180,8 @@ async function runPairing(
+     `host-${now}`,
+     openedBy
+   )
+-  const identity = { hostId, hostName, openedBy, now }
++  const builtInTailscale = connectOptions?.builtInTailscale
++  const identity = { hostId, hostName, openedBy, now, builtInTailscale }
+   assertPairingActive(isDisposed)
+   let journal: MobileRelayPairingJournal | null = null
+   if (offer.relay && dependencies.platform !== 'web') {
+@@ -205,7 +206,7 @@ async function runPairing(
+   })
+   const candidates = direct.candidates
+   const log = createPairingRelayLogger(connectOptions?.onLog)
+-  if (journal) {
++  if (journal && !builtInTailscale) {
+     log(
+       'info',
+       'Relay: pairing candidate started',
+diff --git a/mobile/src/transport/connection/host-logical-client.ts b/mobile/src/transport/connection/host-logical-client.ts
+index 9809f9359555a5ee47136dbdf385f0f85f082da0..4b47f925bac56bb5c065877df07af25929d6a6b0 100644
+--- a/mobile/src/transport/connection/host-logical-client.ts
++++ b/mobile/src/transport/connection/host-logical-client.ts
+@@ -28,11 +28,13 @@ export function openHostLogicalClient(
+ ): RpcClient {
+   // Keep app-visible RPC/subscription identity stable while replacing physical sockets.
+   // Web runs no relay supervisor, so it must keep dialing whatever endpoint it has.
++  const builtInTailscale = Platform.OS === 'android' && host.builtInTailscale === true
+   const logical = createStableLogicalRpcClient(
+-    Platform.OS !== 'web' && skipsDirectEndpoint(host)
++    Platform.OS !== 'web' && !builtInTailscale && skipsDirectEndpoint(host)
+       ? createUndialableDirectClient()
+       : connect(host.endpoint, host.deviceToken, host.publicKeyB64, {
+           onLog,
++          builtInTailscale,
+           hostId: host.id,
+           previouslyConnected: options?.previouslyConnected,
+           prepareDeviceKeyAuth:
+@@ -53,9 +55,11 @@ export function openHostLogicalClient(
+ 
+   setHostReachesOffLan(host.id, host.relay !== undefined || isTailscaleEndpoint(host.endpoint))
+   setHostUsesRelay(host.id, host.relay !== undefined)
+-  const endpointLifecycle = startMobileEndpointLifecycle(logical, host, onLog)
++  const endpointLifecycle = builtInTailscale
++    ? null
++    : startMobileEndpointLifecycle(logical, host, onLog)
+   let wasBackgrounded = AppState.currentState === 'background'
+-  endpointLifecycle.setForeground(AppState.currentState === 'active', false)
++  endpointLifecycle?.setForeground(AppState.currentState === 'active', false)
+   const appStateSubscription = AppState.addEventListener('change', (state) => {
+     if (state === 'background') {
+       wasBackgrounded = true
+@@ -65,7 +69,10 @@ export function openHostLogicalClient(
+     if (active) {
+       wasBackgrounded = false
+     }
+-    endpointLifecycle.setForeground(active, fromBackground)
++    endpointLifecycle?.setForeground(active, fromBackground)
++    if (builtInTailscale && fromBackground) {
++      logical.notifyForeground('app-resume')
++    }
+   })
+   // A definite revocation: cached screens go at once and stay gone until the desktop accepts this
+   // phone again; drafts stay until the host is removed.
+@@ -87,15 +94,15 @@ export function openHostLogicalClient(
+     stopDeviceKeyMigration()
+     stopPageCapabilities()
+     appStateSubscription.remove()
+-    endpointLifecycle.stop()
++    endpointLifecycle?.stop()
+     closeLogical()
+   }
+-  logical.setHeld = (held) => endpointLifecycle.setHeld?.(held)
+-  logical.notifyDemand = () => endpointLifecycle.demand?.()
++  logical.setHeld = (held) => endpointLifecycle?.setHeld?.(held)
++  logical.notifyDemand = () => endpointLifecycle?.demand?.()
+   const notifyLogicalForeground = logical.notifyForeground
+   logical.notifyForeground = (reason = 'focus') => {
+     // Foreground nudges probe/replace; re-entering setForeground would suspend healthy relays.
+-    endpointLifecycle.nudge(reason)
++    endpointLifecycle?.nudge(reason)
+     notifyLogicalForeground(reason)
+   }
+   return logical
+diff --git a/mobile/src/transport/rpc/direct-rpc-client.ts b/mobile/src/transport/rpc/direct-rpc-client.ts
+index 940253656a438c7347ccd5695b582ef9f39adb39..d9b552d8bd844caca42c866e49b1ab14841647fa 100644
+--- a/mobile/src/transport/rpc/direct-rpc-client.ts
++++ b/mobile/src/transport/rpc/direct-rpc-client.ts
+@@ -100,6 +100,7 @@ export class DirectRpcClient implements RpcClient {
+       endpoint,
+       deviceToken,
+       serverPublicKeyB64,
++      builtInTailscale: options.builtInTailscale,
+       prepareDeviceKeyAuth: options.prepareDeviceKeyAuth,
+       getCurrentSocket: () => this.socketSession?.socket ?? null,
+       getState: () => this.getState(),
+diff --git a/mobile/src/transport/rpc/direct-rpc-connect.ts b/mobile/src/transport/rpc/direct-rpc-connect.ts
+index b5af010f00d008e36173250f142d3cfb54d66e6d..5833253754d092105611a92354d1665ecc3d8933 100644
+--- a/mobile/src/transport/rpc/direct-rpc-connect.ts
++++ b/mobile/src/transport/rpc/direct-rpc-connect.ts
+@@ -5,6 +5,7 @@ import type { PrepareMobileDeviceKeyAuth } from '../encryption/mobile-device-key
+ import type { RpcClient } from './rpc-client-contract'
+ 
+ export type ConnectOptions = {
++  builtInTailscale?: boolean
+   onStateChange?: (state: ConnectionState) => void
+   onLog?: ConnectionLogSink
+   /** The paired host, so the capabilities its loaded page declares are advertised too. */
+diff --git a/mobile/src/transport/rpc/direct-rpc-socket.ts b/mobile/src/transport/rpc/direct-rpc-socket.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..19411cc7b00dbb2a670b89f6a476f239011b164e
+--- /dev/null
++++ b/mobile/src/transport/rpc/direct-rpc-socket.ts
+@@ -0,0 +1,12 @@
++export type DirectRpcSocket = Pick<
++  WebSocket,
++  | 'OPEN'
++  | 'readyState'
++  | 'bufferedAmount'
++  | 'send'
++  | 'close'
++  | 'onopen'
++  | 'onmessage'
++  | 'onerror'
++  | 'onclose'
++>
+diff --git a/mobile/src/transport/rpc/direct-socket-framing.ts b/mobile/src/transport/rpc/direct-socket-framing.ts
+index 75f61fae842a79ac866b34eecfa1c416402e94d9..0cc7e37d80485675a078f2119ebc4a5ed72bd182 100644
+--- a/mobile/src/transport/rpc/direct-socket-framing.ts
++++ b/mobile/src/transport/rpc/direct-socket-framing.ts
+@@ -10,6 +10,7 @@ import {
+   type PairedE2EEClientCredential
+ } from '../../../../src/shared/remote-runtime/relay/client/paired-e2ee-v2-physical-channel'
+ import { inflateMobileCompressedFrame } from '../encryption/compressed-frame-inflate'
++import type { DirectRpcSocket } from './direct-rpc-socket'
+ import type { ConnectionLogEmitter } from '../../diagnostics/connection/connection-log-types'
+ import {
+   websocketPayloadToUint8,
+@@ -39,7 +40,7 @@ export type DirectSocketFraming = {
+ export function createDirectSocketFraming(args: {
+   framing: PairedE2EEFraming
+   mayUseLegacy: () => boolean
+-  socket: WebSocket
++  socket: DirectRpcSocket
+   serverPublicKeyB64: string
+   deviceToken: string
+   authCredential?: PairedE2EEClientCredential
+diff --git a/mobile/src/transport/rpc/rpc-client-socket-factory.ts b/mobile/src/transport/rpc/rpc-client-socket-factory.ts
+index ce91a1bcc7dbf5bfe359ae6dafd77ee1ccbd78b1..48f5225ea1beacb25aa1ddea5a4f3837aff75816 100644
+--- a/mobile/src/transport/rpc/rpc-client-socket-factory.ts
++++ b/mobile/src/transport/rpc/rpc-client-socket-factory.ts
+@@ -2,6 +2,7 @@ import type { PairedE2EEFramingPolicy } from '../../../../src/shared/remote-runt
+ import { createDirectE2EEFramingPolicy } from '../encryption/direct-e2ee-framing-policy'
+ import { publicKeyFromBase64 } from '../encryption/e2ee'
+ import { RpcClientSocketSession } from './rpc-client-socket-session'
++import type { DirectRpcSocket } from './direct-rpc-socket'
+ import { redactSocketEndpoint } from '../../diagnostics/connection/socket-event-debug'
+ import type { ConnectionLogEmitter } from '../../diagnostics/connection/connection-log-types'
+ import type { ConnectionState } from '../connection/connection-state'
+@@ -10,10 +11,11 @@ import type { RpcResponse } from './rpc-wire-types'
+ 
+ type SocketFactoryOptions = {
+   endpoint: string
++  builtInTailscale?: boolean
+   deviceToken: string
+   serverPublicKeyB64: string
+   prepareDeviceKeyAuth?: PrepareMobileDeviceKeyAuth
+-  getCurrentSocket: () => WebSocket | null
++  getCurrentSocket: () => DirectRpcSocket | null
+   getState: () => ConnectionState
+   getReconnectAttempt: () => number
+   getLastConnectedAt: () => number | null
+@@ -65,6 +67,7 @@ export class RpcClientSocketFactory {
+     )
+     return new RpcClientSocketSession({
+       endpoint: this.options.endpoint,
++      builtInTailscale: this.options.builtInTailscale,
+       deviceToken: this.options.deviceToken,
+       serverPublicKeyB64: this.options.serverPublicKeyB64,
+       prepareDeviceKeyAuth: this.options.prepareDeviceKeyAuth,
+diff --git a/mobile/src/transport/rpc/rpc-client-socket-session.ts b/mobile/src/transport/rpc/rpc-client-socket-session.ts
+index b67ad6bc6d0292d0a1ce78195af3279f7e01d4c7..e5d52789a59cadd2b85d0a95cbd29e93e31d67b0 100644
+--- a/mobile/src/transport/rpc/rpc-client-socket-session.ts
++++ b/mobile/src/transport/rpc/rpc-client-socket-session.ts
+@@ -11,6 +11,8 @@ import {
+   redactSocketEndpoint
+ } from '../../diagnostics/connection/socket-event-debug'
+ import { RpcSocketDeadlineTimers } from './rpc-socket-deadline-timers'
++import type { DirectRpcSocket } from './direct-rpc-socket'
++import { AndroidTailnetSocket } from '../tailscale/android-tailnet'
+ import { receiveBinaryAsBase64 } from '../encryption/websocket-payload-bytes'
+ import type { ConnectionLogEmitter } from '../../diagnostics/connection/connection-log-types'
+ import type { ConnectionState } from '../connection/connection-state'
+@@ -22,13 +24,14 @@ const UNAUTHORIZED_CLOSE_CODE = 4001
+ 
+ type SocketSessionOptions = {
+   endpoint: string
++  builtInTailscale?: boolean
+   deviceToken: string
+   serverPublicKeyB64: string
+   prepareDeviceKeyAuth?: PrepareMobileDeviceKeyAuth
+   shouldPreferBearerToken?: () => boolean
+   onDeviceKeyFallbackToToken?: () => void
+   framingPolicy: PairedE2EEFramingPolicy
+-  getCurrentSocket: () => WebSocket | null
++  getCurrentSocket: () => DirectRpcSocket | null
+   getState: () => ConnectionState
+   getReconnectAttempt: () => number
+   isIntentionallyClosed: () => boolean
+@@ -45,7 +48,7 @@ type SocketSessionOptions = {
+ }
+ 
+ export class RpcClientSocketSession {
+-  readonly socket: WebSocket
++  readonly socket: DirectRpcSocket
+   readonly constructedAt = Date.now()
+   private framing: DirectSocketFraming | null = null
+   // Why: chosen when the socket opens, so a latch recorded while it was dialing applies.
+@@ -57,7 +60,9 @@ export class RpcClientSocketSession {
+   private readonly deadlines: RpcSocketDeadlineTimers
+ 
+   constructor(private readonly options: SocketSessionOptions) {
+-    this.socket = receiveBinaryAsBase64(new WebSocket(options.endpoint))
++    this.socket = options.builtInTailscale
++      ? new AndroidTailnetSocket(options.endpoint, options.emitLog)
++      : receiveBinaryAsBase64(new WebSocket(options.endpoint))
+     this.deadlines = new RpcSocketDeadlineTimers({
+       isPending: (kind) =>
+         this.options.getCurrentSocket() === this.socket &&
+diff --git a/mobile/src/transport/rpc/rpc-socket-close-evidence.ts b/mobile/src/transport/rpc/rpc-socket-close-evidence.ts
+index 28f20cc91d9fec54c20118d9a48a7981404a7a2c..a056afaa5c719e3d2e6c1214bc6fe5b7603f7a74 100644
+--- a/mobile/src/transport/rpc/rpc-socket-close-evidence.ts
++++ b/mobile/src/transport/rpc/rpc-socket-close-evidence.ts
+@@ -1,3 +1,4 @@
++import type { DirectRpcSocket } from './direct-rpc-socket'
+ import { describeSocketEvent } from '../../diagnostics/connection/socket-event-debug'
+ import type { ConnectionState } from '../connection/connection-state'
+ 
+@@ -13,14 +14,14 @@ type SocketCloseLogOptions = {
+ }
+ 
+ export class RpcSynthesizedCloseIndex {
+-  private readonly authenticationBySocket = new WeakMap<WebSocket, number>()
++  private readonly authenticationBySocket = new WeakMap<DirectRpcSocket, number>()
+ 
+-  remember(socket: WebSocket, authenticationGeneration: number): void {
++  remember(socket: DirectRpcSocket, authenticationGeneration: number): void {
+     this.authenticationBySocket.set(socket, authenticationGeneration)
+   }
+ 
+   takeUnauthorized(
+-    socket: WebSocket,
++    socket: DirectRpcSocket,
+     closeCode: number | undefined,
+     authenticationGeneration: number,
+     unauthorizedCloseCode: number
+@@ -34,8 +35,8 @@ export class RpcSynthesizedCloseIndex {
+ }
+ 
+ export function isStaleRpcSocketEvent(
+-  current: WebSocket | null,
+-  opening: WebSocket,
++  current: DirectRpcSocket | null,
++  opening: DirectRpcSocket,
+   eventName: string,
+   state: ConnectionState,
+   attempt: number
+diff --git a/mobile/src/transport/tailscale/TailnetSettings.tsx b/mobile/src/transport/tailscale/TailnetSettings.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..06f04d95caf56353f894e3124d921cc6109720f8
+--- /dev/null
++++ b/mobile/src/transport/tailscale/TailnetSettings.tsx
+@@ -0,0 +1,105 @@
++import { useEffect, useState } from 'react'
++import { Alert, Linking, Switch } from 'react-native'
++import { ListRow } from '../../components/list/ListGroup'
++import { useMobileTranslation } from '../../i18n/use-mobile-translation'
++import { SettingsNote, SettingsSection } from '../../settings/settings-screen-frame'
++import { androidTailnet, type TailnetStatus } from './android-tailnet'
++
++export function useTailnetStatus(enabled: boolean): TailnetStatus | null {
++  const [status, setStatus] = useState<TailnetStatus | null>(null)
++  useEffect(() => {
++    if (!androidTailnet || !enabled) {
++      setStatus(null)
++      return
++    }
++    const tailnet = androidTailnet
++    let active = true
++    let next: ReturnType<typeof setTimeout>
++    const refresh = async () => {
++      const result = await tailnet.status().catch(() => ({
++        state: 'Unavailable',
++        authUrl: '',
++        node: ''
++      }))
++      if (active) {
++        setStatus(result)
++        next = setTimeout(() => void refresh(), 2_000)
++      }
++    }
++    void refresh()
++    return () => {
++      active = false
++      clearTimeout(next)
++    }
++  }, [enabled])
++  return enabled ? status : null
++}
++
++export function TailnetSettings({
++  enabled,
++  onChange,
++  status,
++  needsAddress
++}: {
++  enabled: boolean
++  onChange: (value: boolean) => void
++  status: TailnetStatus | null
++  needsAddress: boolean
++}) {
++  const t = useMobileTranslation()
++  if (!androidTailnet) {
++    return null
++  }
++  const title = t('tailnet.builtIn', 'Built-in Tailscale')
++  const authUrl = status?.state === 'Running' ? '' : status?.authUrl
++  const [main, detail] = (() => {
++    switch (status?.state) {
++      case 'Running':
++        return [t('tailnet.connected', 'Tailnet connected'), status.node || undefined]
++      case 'NeedsMachineAuth':
++        return [t('tailnet.approval', 'Approve this device in the Tailscale admin console')]
++      case 'NeedsLogin':
++        return [t('tailnet.needsSignIn', 'Tailscale sign-in required')]
++      case 'Unavailable':
++        return [t('tailnet.unavailable', 'Built-in Tailscale is unavailable')]
++      default:
++        return [t('tailnet.starting', 'Connecting to Tailscale…')]
++    }
++  })()
++  async function openSignIn(url: string) {
++    try {
++      await Linking.openURL(url)
++    } catch {
++      Alert.alert(t('tailnet.browserError', 'Couldn’t open the Tailscale sign-in page.'))
++    }
++  }
++
++  return (
++    <SettingsSection
++      footer={
++        enabled && needsAddress ? (
++          <SettingsNote error>
++            {t(
++              'tailnet.addressRequired',
++              'Enter the computer’s Tailscale IP or full MagicDNS name.'
++            )}
++          </SettingsNote>
++        ) : undefined
++      }
++    >
++      <ListRow
++        title={title}
++        accessory={<Switch accessibilityLabel={title} value={enabled} onValueChange={onChange} />}
++      />
++      {enabled ? (
++        <ListRow
++          title={authUrl ? t('tailnet.signIn', 'Sign in to Tailscale') : main}
++          subtitle={detail}
++          wrapTitle
++          onPress={authUrl ? () => void openSignIn(authUrl) : undefined}
++          accent={Boolean(authUrl)}
++        />
++      ) : null}
++    </SettingsSection>
++  )
++}
+diff --git a/mobile/src/transport/tailscale/android-tailnet.ts b/mobile/src/transport/tailscale/android-tailnet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f91d2a1bef52a3bc3a4bb96f6e7e494b7c35494
+--- /dev/null
++++ b/mobile/src/transport/tailscale/android-tailnet.ts
+@@ -0,0 +1,183 @@
++import { requireOptionalNativeModule, type EventSubscription } from 'expo-modules-core'
++import { Platform } from 'react-native'
++import type { DirectRpcSocket } from '../rpc/direct-rpc-socket'
++import { MOBILE_PAIRED_E2EE_PRIMITIVES } from '../encryption/mobile-paired-e2ee-primitives'
++import type { ConnectionLogEmitter } from '../../diagnostics/connection/connection-log-types'
++
++export type TailnetStatus = {
++  state: string
++  authUrl: string
++  node: string
++}
++
++type PeerPath = 'udp-direct' | 'peer-relay' | 'derp' | 'unknown'
++
++type SocketEvent = { id: number } & (
++  | { type: 'open' }
++  | { type: 'text' | 'binary'; data: string }
++  | { type: 'close'; code: number }
++  | { type: 'error'; message: string }
++  | { type: 'sent'; bytes: number }
++)
++
++type TailnetModule = {
++  status(): Promise<TailnetStatus>
++  open(id: number, endpoint: string): void
++  send(id: number, binary: boolean, payload: string, bytes: number): void
++  peerPath(id: number): Promise<PeerPath>
++  close(id: number): void
++  addListener(event: 'tailnetSocket', callback: (event: SocketEvent) => void): EventSubscription
++}
++
++export const androidTailnet =
++  Platform.OS === 'android' ? requireOptionalNativeModule<TailnetModule>('OrcaTailnet') : null
++
++const pathLabels: Record<PeerPath, string> = {
++  'udp-direct': 'UDP direct',
++  'peer-relay': 'Tailscale peer relay',
++  derp: 'Tailscale DERP relay',
++  unknown: 'Unknown'
++}
++const encoder = new TextEncoder()
++let nextSocketId = 0
++
++export class AndroidTailnetSocket implements DirectRpcSocket {
++  readonly OPEN = WebSocket.OPEN
++  readyState: WebSocket['readyState'] = WebSocket.CONNECTING
++  bufferedAmount = 0
++  onopen: DirectRpcSocket['onopen'] = null
++  onmessage: DirectRpcSocket['onmessage'] = null
++  onerror: DirectRpcSocket['onerror'] = null
++  onclose: DirectRpcSocket['onclose'] = null
++  private readonly id = ++nextSocketId
++  private started = false
++  private readonly subscription: EventSubscription | undefined
++  private pathTimer: ReturnType<typeof setTimeout> | undefined
++  private lastPath: PeerPath | undefined
++
++  constructor(
++    endpoint: string,
++    private readonly emitLog: ConnectionLogEmitter
++  ) {
++    this.subscription = androidTailnet?.addListener('tailnetSocket', (event) => {
++      if (event.id === this.id) {
++        this.handleEvent(event)
++      }
++    })
++    queueMicrotask(() => {
++      if (this.readyState !== WebSocket.CONNECTING) {
++        return
++      }
++      try {
++        if (!androidTailnet) {
++          throw new Error('Built-in Tailscale is unavailable in this Android build')
++        }
++        androidTailnet.open(this.id, endpoint)
++        this.started = true
++      } catch {
++        this.handleEvent({
++          id: this.id,
++          type: 'error',
++          message: 'Could not open built-in Tailscale socket'
++        })
++        this.handleEvent({ id: this.id, type: 'close', code: 1006 })
++      }
++    })
++  }
++
++  send(data: Parameters<WebSocket['send']>[0]): void {
++    if (!androidTailnet || this.readyState !== this.OPEN) {
++      throw new Error('Tailscale socket is closed')
++    }
++    const bytes =
++      typeof data === 'string'
++        ? encoder.encode(data)
++        : ArrayBuffer.isView(data)
++          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
++          : data instanceof ArrayBuffer
++            ? new Uint8Array(data)
++            : null
++    if (!bytes) {
++      throw new TypeError('Unsupported Tailscale WebSocket frame')
++    }
++    androidTailnet.send(
++      this.id,
++      typeof data !== 'string',
++      typeof data === 'string' ? data : MOBILE_PAIRED_E2EE_PRIMITIVES.encodeBase64(bytes),
++      bytes.byteLength
++    )
++    this.bufferedAmount += bytes.byteLength
++  }
++
++  close(): void {
++    if (this.readyState === WebSocket.CLOSING || this.readyState === WebSocket.CLOSED) {
++      return
++    }
++    if (!this.started) {
++      this.dispose()
++      return
++    }
++    this.readyState = WebSocket.CLOSING
++    clearTimeout(this.pathTimer)
++    androidTailnet?.close(this.id)
++  }
++
++  private dispose(): void {
++    this.readyState = WebSocket.CLOSED
++    this.subscription?.remove()
++    clearTimeout(this.pathTimer)
++    this.bufferedAmount = 0
++  }
++
++  private handleEvent(event: SocketEvent): void {
++    if (
++      this.readyState === WebSocket.CLOSED ||
++      (this.readyState === WebSocket.CLOSING && event.type !== 'close')
++    ) {
++      return
++    }
++    const socket = this as unknown as WebSocket
++    switch (event.type) {
++      case 'open':
++        this.readyState = this.OPEN
++        this.onopen?.call(socket, { type: 'open' } as Event)
++        void this.readPeerPath()
++        break
++      case 'text':
++      case 'binary':
++        this.onmessage?.call(socket, {
++          type: 'message',
++          data: event.type === 'binary' ? { base64: event.data } : event.data
++        } as MessageEvent)
++        break
++      case 'sent':
++        this.bufferedAmount = Math.max(0, this.bufferedAmount - event.bytes)
++        break
++      case 'error':
++        this.emitLog('warn', 'Built-in Tailscale', event.message)
++        this.onerror?.call(socket, { type: 'error', message: event.message } as unknown as Event)
++        break
++      case 'close':
++        this.dispose()
++        this.onclose?.call(socket, {
++          type: 'close',
++          code: event.code,
++          wasClean: event.code !== 1006
++        } as CloseEvent)
++        break
++    }
++  }
++
++  private async readPeerPath(): Promise<void> {
++    const path =
++      (await androidTailnet?.peerPath(this.id).catch(() => 'unknown' as const)) ?? 'unknown'
++    if (this.readyState !== this.OPEN) {
++      return
++    }
++    if (path !== this.lastPath) {
++      this.lastPath = path
++      this.emitLog('info', 'Built-in Tailscale peer path', pathLabels[path])
++    }
++    this.pathTimer = setTimeout(() => void this.readPeerPath(), 5_000)
++  }
++}

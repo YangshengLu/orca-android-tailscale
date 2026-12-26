@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: YangshengLu <4264470+YangshengLu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:15:48 +0800
+Subject: [PATCH] Use private Android storage for Tailscale log state
+
+
+diff --git a/mobile/modules/orca-tailscale/native/tailnet.go b/mobile/modules/orca-tailscale/native/tailnet.go
+index 8c0ab1a48af4edbe6c508085e8141262aedef488..33937eda39abaa9bf68ae611899d3577ddc47c3f 100644
+--- a/mobile/modules/orca-tailscale/native/tailnet.go
++++ b/mobile/modules/orca-tailscale/native/tailnet.go
+@@ -37,7 +37,7 @@ func startNode(dir string) (*tsnet.Server, error) {
+ 				nodeErr = fmt.Errorf("tsnet startup panic: %T", failure)
+ 			}
+ 		}()
+-		if nodeErr = os.MkdirAll(dir, 0700); nodeErr != nil {
++		if nodeErr = configureNodeDirectory(dir); nodeErr != nil {
+ 			return
+ 		}
+ 		server := &tsnet.Server{Dir: dir, Hostname: "orca-android", UserLogf: func(string, ...any) {}}
+@@ -49,6 +49,14 @@ func startNode(dir string) (*tsnet.Server, error) {
+ 	return node, nodeErr
+ }
+ 
++func configureNodeDirectory(dir string) error {
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return err
++	}
++	// Android app processes have no writable HOME, current directory, or default temp.
++	return os.Setenv("TS_LOGS_DIR", dir)
++}
++
+ func findPeer(status *ipnstate.Status, host string) (*ipnstate.PeerStatus, netip.Addr) {
+ 	ip, _ := netip.ParseAddr(host)
+ 	for _, peer := range status.Peer {
+diff --git a/mobile/modules/orca-tailscale/native/tailnet_test.go b/mobile/modules/orca-tailscale/native/tailnet_test.go
+index d89dffd235bf30bffa1553dd8204a76d9207eeae..8d1409f36be86559592b04b72000b0ea2af12b88 100644
+--- a/mobile/modules/orca-tailscale/native/tailnet_test.go
++++ b/mobile/modules/orca-tailscale/native/tailnet_test.go
+@@ -6,11 +6,13 @@ import (
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/netip"
++	"path/filepath"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/coder/websocket"
+ 	"tailscale.com/ipn/ipnstate"
++	"tailscale.com/logpolicy"
+ 	"tailscale.com/net/netns"
+ 	"tailscale.com/tailcfg"
+ 	"tailscale.com/tsnet"
+@@ -123,3 +125,14 @@ func TestPeerPath(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestNodeDirectorySuppliesLogPolicy(t *testing.T) {
++	t.Setenv("TS_LOGS_DIR", "")
++	dir := filepath.Join(t.TempDir(), "private-tailnet")
++	if err := configureNodeDirectory(dir); err != nil {
++		t.Fatal(err)
++	}
++	if got := logpolicy.LogsDir(logger.Discard); got != dir {
++		t.Fatalf("Tailscale log directory = %q, want %q", got, dir)
++	}
++}

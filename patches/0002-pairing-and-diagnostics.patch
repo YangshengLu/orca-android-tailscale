@@ -1,0 +1,1879 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: YangshengLu <4264470+YangshengLu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:58:17 +0800
+Subject: [PATCH] Confirm Android pairing before dialing and retain shareable
+ crash diagnostics
+
+
+diff --git a/mobile/app.json b/mobile/app.json
+index 17593040d4c393f61aa139eb7447937c853d6cb0..9a28e1a52cc453e1224d8b5f5d7429c8d6b6474f 100644
+--- a/mobile/app.json
++++ b/mobile/app.json
+@@ -92,7 +92,7 @@
+         "android.permission.USE_FINGERPRINT"
+       ],
+       "package": "dev.orca.app",
+-      "versionCode": 48,
++      "versionCode": 49,
+       "googleServicesFile": "./google-services.json"
+     },
+     "plugins": [
+diff --git a/mobile/app/+native-intent.tsx b/mobile/app/+native-intent.tsx
+index 965d9aeef3e06e556cc96dfde829d45c6b5c184d..90117df4c0cdd1f25eb7b2b6f5169609e003ae41 100644
+--- a/mobile/app/+native-intent.tsx
++++ b/mobile/app/+native-intent.tsx
+@@ -1,5 +1,7 @@
+ // usePairingLinks owns a connect trip's "Open Orca" return and every orca://bot link; app/ has no route
+ // for either, so Expo Router would land on Unmatched Route after usePairingLinks already went Home.
++import { Platform } from 'react-native'
++import { extractPairingCodeFromUrl } from '../src/pairing/pairing'
+ import { isSignInReturn } from '../src/account/sign-in-page'
+ import { signInServiceUrl } from '../src/account/sign-in-service-url'
+ import { parseBotLinkTarget } from '../src/bots/links/bot-link-target'
+@@ -10,6 +12,12 @@ export function redirectSystemPath({ path }: { path: string | null }): string |
+   if (path !== null && signInServiceUrl !== null && isSignInReturn(path)) {
+     return null
+   }
++  if (Platform.OS === 'android' && path !== null) {
++    const code = extractPairingCodeFromUrl(path)
++    if (code) {
++      return `/pair-confirm?code=${encodeURIComponent(code)}`
++    }
++  }
+   return path !== null && (isConnectorReturnLink(path) || parseBotLinkTarget(path) !== null)
+     ? null
+     : path
+diff --git a/mobile/app/about.tsx b/mobile/app/about.tsx
+index e2b30faa0fd1e484013b822293b97da5a66d6347..751c0c472b424438f8c3771b05e281ef4b482079 100644
+--- a/mobile/app/about.tsx
++++ b/mobile/app/about.tsx
+@@ -1,7 +1,12 @@
+ import { useRef, useState } from 'react'
+-import { Linking, Platform } from 'react-native'
++import { Alert, Linking, Platform } from 'react-native'
+ import { useRouter } from 'expo-router'
+ import Constants from 'expo-constants'
++import { ListRow } from '../src/components/list/ListGroup'
++import { SettingsSection } from '../src/settings/settings-screen-frame'
++import { useMobileTranslation } from '../src/i18n/use-mobile-translation'
++import { mobileCrashStore } from '../src/diagnostics/crash/mobile-crash-capture'
++import { savedCrashRequests } from '../src/diagnostics/crash/mobile-crash-share'
+ import AboutScreen from '../src/settings/about-screen'
+ import { SettingsAppUpdateSection } from '../src/settings/settings-app-update-section'
+ import {
+@@ -21,6 +26,7 @@ function getVersionLabel(): string {
+ 
+ export default function NativeAboutRoute() {
+   const router = useRouter()
++  const t = useMobileTranslation()
+   const versionTaps = useRef(0)
+   const [crashTest, setCrashTest] = useState(false)
+   return (
+@@ -37,6 +43,20 @@ export default function NativeAboutRoute() {
+       }}
+     >
+       <SettingsAppUpdateSection />
++      {Platform.OS === 'android' ? (
++        <SettingsSection>
++          <ListRow
++            title={t('crashReport.viewSaved', 'View crash diagnostics')}
++            onPress={() => {
++              if (mobileCrashStore.latest()) {
++                savedCrashRequests.notify()
++              } else {
++                Alert.alert(t('crashReport.noSaved', 'No saved crash diagnostics.'))
++              }
++            }}
++          />
++        </SettingsSection>
++      ) : null}
+       <MobileCrashTestSheet visible={crashTest} onClose={() => setCrashTest(false)} />
+     </AboutScreen>
+   )
+diff --git a/mobile/app/pair-confirm.tsx b/mobile/app/pair-confirm.tsx
+index a0f844426d75bfe70efc603562c3db5e0f47d24d..35e5d78f006d885cfb043cc74eb234a89530f494 100644
+--- a/mobile/app/pair-confirm.tsx
++++ b/mobile/app/pair-confirm.tsx
+@@ -1,11 +1,12 @@
+ import { useCallback, useRef, useState } from 'react'
+-import { View, BackHandler, ScrollView, Text, type HostInstance } from 'react-native'
++import { View, BackHandler, Platform, ScrollView, Text, type HostInstance } from 'react-native'
+ import { useSafeAreaInsets } from 'react-native-safe-area-context'
+ import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
+ import { ChevronLeft, CircleAlert, Laptop } from 'lucide-react-native'
+ import { pairConfirmServerName } from '../src/pairing/pair-confirm-server-name'
+ import { resolvePairingPeerIdentity } from '../src/pairing/pairing-peer-identity'
+ import {
++  pairingTransport,
+   resolvePairConfirmRouteState,
+   type PairConfirmRouteState
+ } from '../src/pairing/pair-confirm-state'
+@@ -39,7 +40,7 @@ import { isTailscaleEndpoint } from '../../src/shared/remote-runtime/remote-runt
+ import { TextField } from '../src/components/composer-input/TextField'
+ import { displayHostEndpoint } from '../src/transport/hosts/host-endpoint'
+ import { resolveHostEndpointEdit } from '../src/transport/hosts/host-endpoint-edit'
+-import { androidTailnet } from '../src/transport/tailscale/android-tailnet'
++import { SettingsNote } from '../src/settings/settings-screen-frame'
+ import { TailnetSettings, useTailnetStatus } from '../src/transport/tailscale/TailnetSettings'
+ 
+ type Status = 'awaiting-confirm' | 'connecting' | 'error'
+@@ -83,6 +84,7 @@ function PairConfirmContent({
+   const activePairingAttemptRef = useRef<PreProfilePairingAttempt | null>(null)
+ 
+   const offer = routeState.offer
++  const android = Platform.OS === 'android'
+   const [builtInTailscale, setBuiltInTailscale] = useState(false)
+   const [tailnetAddress, setTailnetAddress] = useState(() =>
+     offer && isTailscaleEndpoint(offer.endpoint) ? displayHostEndpoint(offer.endpoint) : ''
+@@ -94,8 +96,9 @@ function PairConfirmContent({
+     tailnetEdit && tailnetEdit.kind !== 'invalid' && isTailscaleEndpoint(tailnetEdit.endpoint)
+       ? tailnetEdit.endpoint
+       : null
+-  const tailnetReady =
+-    !builtInTailscale || (tailnetStatus?.state === 'Running' && tailnetEndpoint !== null)
++  const transport = offer
++    ? pairingTransport(offer, builtInTailscale, tailnetStatus?.state === 'Running', tailnetEndpoint)
++    : null
+   const peerIdentity = offer ? resolvePairingPeerIdentity(offer) : null
+   const resolvedStatus =
+     status === 'awaiting-confirm' && routeState.kind === 'error' ? 'error' : status
+@@ -133,19 +136,18 @@ function PairConfirmContent({
+   }, [])
+ 
+   async function confirm() {
+-    if (!offer || !tailnetReady) {
++    if (!transport || activePairingAttemptRef.current) {
+       return
+     }
+     setStatus('connecting')
+     logsRef.current = []
+     setLogs([])
+-    activePairingAttemptRef.current?.dispose()
+ 
+     const attempt = startPreProfilePairing({
+-      offer: tailnetEndpoint ? { ...offer, endpoint: tailnetEndpoint } : offer,
++      offer: transport.offer,
+       timeoutMs: PAIRING_OVERALL_TIMEOUT_MS,
+       connectOptions: {
+-        builtInTailscale: androidTailnet ? builtInTailscale : undefined,
++        builtInTailscale: android ? transport.builtIn : undefined,
+         onLog: (entry) => {
+           if (!mountedRef.current || activePairingAttemptRef.current !== attempt) {
+             return
+@@ -246,34 +248,45 @@ function PairConfirmContent({
+             ) : null}
+           </View>
+         ) : null}
+-        {androidTailnet ? (
+-          <>
+-            {builtInTailscale ? (
+-              <TextField
+-                label={t('tailnet.address', 'Tailscale address')}
+-                value={tailnetAddress}
+-                onChangeText={setTailnetAddress}
+-                placeholder="100.x.x.x"
+-                autoCapitalize="none"
+-                autoCorrect={false}
+-                keyboardType="url"
+-              />
+-            ) : null}
+-            <TailnetSettings
+-              enabled={builtInTailscale}
+-              onChange={setBuiltInTailscale}
+-              status={tailnetStatus}
+-              needsAddress={tailnetEndpoint === null}
+-            />
+-          </>
+-        ) : null}
+       </MobileStateView>
+     )
+     body = (
+       <>
+-        {androidTailnet ? (
++        {android ? (
+           <ScrollView contentContainerStyle={styles.scrollFill} keyboardShouldPersistTaps="handled">
+             {confirmation}
++            <View style={styles.transportChoices}>
++              {builtInTailscale ? (
++                <TextField
++                  label={t('tailnet.address', 'Tailscale address')}
++                  value={tailnetAddress}
++                  onChangeText={setTailnetAddress}
++                  placeholder="100.x.x.x"
++                  autoCapitalize="none"
++                  autoCorrect={false}
++                  keyboardType="url"
++                />
++              ) : null}
++              <TailnetSettings
++                enabled={builtInTailscale}
++                onChange={setBuiltInTailscale}
++                status={tailnetStatus}
++                needsAddress={tailnetEndpoint === null}
++              />
++              {offer.relay ? (
++                <SettingsNote>
++                  {builtInTailscale
++                    ? t(
++                        'tailnet.relayDisabledForPairing',
++                        'This pairing connects with the built-in node.'
++                      )
++                    : t(
++                        'tailnet.standardPairingRelay',
++                        'Standard pairing can also connect via Orca Relay.'
++                      )}
++                </SettingsNote>
++              ) : null}
++            </View>
+           </ScrollView>
+         ) : (
+           confirmation
+@@ -281,7 +294,7 @@ function PairConfirmContent({
+         <View style={[styles.foot, { paddingBottom: Math.max(insets.bottom, spacing.lg) }]}>
+           <SheetPrimaryButton
+             label={t('app.pairConfirm.pairButton', 'Pair')}
+-            disabled={!tailnetReady}
++            disabled={!transport}
+             onPress={() => void confirm()}
+           />
+           <SheetSecondaryButton label={t('common.cancel', 'Cancel')} onPress={cancel} />
+@@ -336,6 +349,7 @@ const stylesSheet = themedStyleSheet((colors) => ({
+     backgroundColor: colors.bgBase
+   },
+   scrollFill: { flexGrow: 1 },
++  transportChoices: { marginHorizontal: spacing.lg, gap: spacing.sm, paddingBottom: spacing.md },
+   foot: {
+     gap: spacing.sm,
+     paddingHorizontal: spacing.lg
+diff --git a/mobile/app/pair-scan.tsx b/mobile/app/pair-scan.tsx
+index d4451fd65e83ba78182b92f6f2723d8dab7f195f..b27414854da06c42d59c3cce25d256a5e4ab78eb 100644
+--- a/mobile/app/pair-scan.tsx
++++ b/mobile/app/pair-scan.tsx
+@@ -1,10 +1,10 @@
+ import { useState, useRef, useCallback, useEffect } from 'react'
+-import { AppState, View, Linking, ScrollView } from 'react-native'
++import { AppState, View, Linking, Platform, ScrollView } from 'react-native'
+ import { useSafeAreaInsets } from 'react-native-safe-area-context'
+ import { useCameraPermissions } from 'expo-camera'
+ import { useFocusEffect, useRouter } from 'expo-router'
+ import { CameraOff, ChevronLeft, CircleAlert } from 'lucide-react-native'
+-import { decodePairingUrl, parsePairingCode } from '../src/pairing/pairing'
++import { planPairingInput } from '../src/pairing/pairing-input-action'
+ import { getPairingScanErrorMessage } from '../src/pairing/pairing-scan-error-message'
+ import { takePastedPairingCode } from '../src/pairing/pasted-pairing-code'
+ import {
+@@ -101,8 +101,8 @@ export default function PairScanScreen() {
+       processingRef.current = true
+       setLastCodePasted(false)
+ 
+-      const offer = decodePairingUrl(data)
+-      if (!offer) {
++      const action = planPairingInput(data, 'qr', Platform.OS)
++      if (action.kind === 'invalid') {
+         triggerError()
+         setStatus('error')
+         setErrorMessage(getPairingScanErrorMessage(data, t))
+@@ -112,9 +112,18 @@ export default function PairScanScreen() {
+ 
+       setDecoded(true)
+       triggerSelection()
+-      void waitForBeat(SCAN_DECODE_BEAT_MS).then(() => testAndSave(offer))
++      void waitForBeat(SCAN_DECODE_BEAT_MS).then(() => {
++        if (!mountedRef.current) {
++          return
++        }
++        if (action.kind === 'confirm') {
++          router.replace(action.route)
++        } else {
++          void testAndSave(action.offer)
++        }
++      })
+     },
+-    [t]
++    [router, t]
+   )
+ 
+   const handlePasteSubmit = useCallback(
+@@ -129,8 +138,8 @@ export default function PairScanScreen() {
+       logsRef.current = []
+       setLogs([])
+ 
+-      const offer = parsePairingCode(input)
+-      if (!offer) {
++      const action = planPairingInput(input, 'paste', Platform.OS)
++      if (action.kind === 'invalid') {
+         triggerError()
+         setStatus('error')
+         setErrorMessage(
+@@ -143,9 +152,13 @@ export default function PairScanScreen() {
+         return
+       }
+ 
+-      void testAndSave(offer)
++      if (action.kind === 'confirm') {
++        router.replace(action.route)
++      } else {
++        void testAndSave(action.offer)
++      }
+     },
+-    [t]
++    [router, t]
+   )
+ 
+   const pastedCodeHandledRef = useRef(false)
+diff --git a/mobile/app/pair.tsx b/mobile/app/pair.tsx
+index 550a8f8ec62ec40c09d31234ee3985e9adc3936e..153a19875e4ae355a4a1bf0e3485954c534b2fdb 100644
+--- a/mobile/app/pair.tsx
++++ b/mobile/app/pair.tsx
+@@ -5,6 +5,7 @@ import { radii, spacing, typography, pressedStyle } from '../src/theme/mobile-th
+ import { themedStyleSheet, useThemedStyles } from '../src/theme/themed-styles'
+ import { useMobileColors } from '../src/theme/use-mobile-color-scheme'
+ import { useMobileTranslation } from '../src/i18n/use-mobile-translation'
++import { pairingConfirmationRoute } from '../src/pairing/pairing-input-action'
+ import { extractPairingCodeFromUrl } from '../src/pairing/pairing'
+ 
+ export default function PairRedirectScreen() {
+@@ -25,7 +26,7 @@ export default function PairRedirectScreen() {
+     async function redirectToConfirm() {
+       const codeParam = Array.isArray(params.code) ? params.code[0] : params.code
+       if (codeParam) {
+-        router.replace({ pathname: '/pair-confirm', params: { code: codeParam } })
++        router.replace(pairingConfirmationRoute(codeParam))
+         return
+       }
+ 
+@@ -35,7 +36,7 @@ export default function PairRedirectScreen() {
+         return
+       }
+       if (code) {
+-        router.replace({ pathname: '/pair-confirm', params: { code } })
++        router.replace(pairingConfirmationRoute(code))
+         return
+       }
+       setMissingCode(true)
+diff --git a/mobile/modules/orca-crash-capture/android/build.gradle b/mobile/modules/orca-crash-capture/android/build.gradle
+index 3788d77bde693e6f7af390a395551354832b5679..51ffd9de26c202f6f27fc39b774423b27e44bfd8 100644
+--- a/mobile/modules/orca-crash-capture/android/build.gradle
++++ b/mobile/modules/orca-crash-capture/android/build.gradle
+@@ -13,3 +13,8 @@ useDefaultAndroidSdkVersions()
+ android {
+   namespace 'expo.modules.orcacrashcapture'
+ }
++
++dependencies {
++  implementation 'com.google.protobuf:protobuf-javalite:4.34.1'
++  testImplementation 'junit:junit:4.13.2'
++}
+diff --git a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidCrashStage.kt b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidCrashStage.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec82ebda0b521d863574d05dd83fa0efa399c8b4
+--- /dev/null
++++ b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidCrashStage.kt
+@@ -0,0 +1,51 @@
++package expo.modules.orcacrashcapture
++
++import android.app.ActivityManager
++import android.content.Context
++import android.os.Build
++
++/** ProcessExitInfo preserves this small allowlisted summary even after a native abort. */
++object AndroidCrashStage {
++  enum class Stage(val label: String) {
++    LOAD("ts-load"), LOADED("ts-loaded"), LOAD_FAILED("ts-load-error"),
++    NETWORK("ts-network"), START("ts-start"), READY("ts-ready"),
++    START_FAILED("ts-start-error"), DIAL("ts-dial"), OPEN("ts-open"),
++    DIAL_FAILED("ts-dial-error"), CLOSED("ts-closed")
++  }
++
++  private var manager: ActivityManager? = null
++  private var build = ""
++  private val recent = ArrayDeque<Stage>()
++
++  @Synchronized
++  internal fun install(context: Context, version: String) {
++    manager = runCatching { context.getSystemService(ActivityManager::class.java) }.getOrNull()
++    build = version
++    publish()
++  }
++
++  @Synchronized
++  fun record(stage: Stage) {
++    if (recent.lastOrNull() == stage) return
++    if (recent.size == 5) recent.removeFirst()
++    recent.addLast(stage)
++    publish()
++  }
++
++  @Synchronized
++  internal fun history(): String = recent.joinToString(" > ") { it.label }
++
++  internal fun decodeHistory(raw: String): String =
++    raw.split(',').filter { label -> Stage.entries.any { it.label == label } }.joinToString(" > ")
++
++  private fun publish() {
++    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
++    try {
++      manager?.setProcessStateSummary(
++        "$build\n${recent.joinToString(",") { it.label }}".toByteArray()
++      )
++    } catch (_: Exception) {
++      // Java exceptions can still carry the in-process history.
++    }
++  }
++}
+diff --git a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidNativeTombstone.kt b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidNativeTombstone.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6041fda313f8d3f3dd5eaff16b2e64ad0e97eb1
+--- /dev/null
++++ b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/AndroidNativeTombstone.kt
+@@ -0,0 +1,119 @@
++package expo.modules.orcacrashcapture
++
++import com.google.protobuf.CodedInputStream
++import com.google.protobuf.WireFormat
++import java.io.InputStream
++
++internal data class AndroidNativeTrace(val signal: Int, val signalCode: Int?, val thread: String?, val stack: String)
++
++private const val MAX_TRACE_BYTES = 2 * 1024 * 1024
++private const val MAX_FRAMES = 35
++private val LIBRARY = Regex("^[A-Za-z0-9._+-]{1,96}\\.(?:so|apk|jar|oat)$")
++private val SYMBOL = Regex("^[A-Za-z_.$][A-Za-z0-9_.$:<>()+~ /-]{0,150}$")
++private val THREAD = Regex("^[A-Za-z0-9_-]{1,32}$")
++
++// Field numbers are from AOSP debuggerd/proto/tombstone.proto. Read only signal metadata and the
++// crashing thread's backtrace. Registers, memory, file descriptors, logs and abort prose stay out.
++internal fun readAndroidNativeTombstone(stream: InputStream): AndroidNativeTrace {
++  val input = CodedInputStream.newInstance(stream).apply { setSizeLimit(MAX_TRACE_BYTES) }
++  var tid = -1
++  var signal = 0
++  var signalCode: Int? = null
++  var thread: String? = null
++  var frames = emptyList<String>()
++  try {
++    input.fields { field ->
++      when (field) {
++        6 -> tid = input.readUInt32()
++        10 -> input.message {
++          input.fields signalField@{ part ->
++            when (part) {
++              1 -> signal = input.readInt32()
++              3 -> signalCode = input.readInt32()
++              else -> return@signalField false
++            }
++            true
++          }
++        }
++        16 -> input.message {
++          var key = -1
++          input.fields entry@{ part ->
++            when (part) {
++              1 -> key = input.readUInt32()
++              2 -> {
++                if (key != tid || tid < 0) return@entry false
++                input.message {
++                  val trace = readThread(input)
++                  thread = trace.first
++                  frames = trace.second
++                }
++              }
++              else -> return@entry false
++            }
++            true
++          }
++        }
++        else -> return@fields false
++      }
++      true
++    }
++  } catch (_: java.io.IOException) {
++    // Truncated/oversize traces can still have already yielded the signal and frames.
++  }
++  return AndroidNativeTrace(signal, signalCode, thread, frames.joinToString("\n"))
++}
++
++private fun readThread(input: CodedInputStream): Pair<String?, List<String>> {
++  var name: String? = null
++  val frames = mutableListOf<String>()
++  input.fields { field ->
++    when (field) {
++      2 -> name = input.readString().takeIf(THREAD::matches)
++      4 -> {
++        if (frames.size >= MAX_FRAMES) return@fields false
++        input.message { readFrame(input)?.let(frames::add) }
++      }
++      else -> return@fields false
++    }
++    true
++  }
++  return name to frames
++}
++
++private fun readFrame(input: CodedInputStream): String? {
++  var pc = 0UL
++  var library: String? = null
++  var symbol: String? = null
++  var offset = 0UL
++  input.fields { field ->
++    when (field) {
++      1 -> pc = input.readUInt64().toULong()
++      4 -> symbol = input.readString().takeIf(SYMBOL::matches)
++      5 -> offset = input.readUInt64().toULong()
++      6 -> library = input.readString().substringAfterLast('/').takeIf(LIBRARY::matches)
++      else -> return@fields false
++    }
++    true
++  }
++  if (pc == 0UL && library == null && symbol == null) return null
++  return buildString {
++    append("pc ").append(pc.toString(16)).append(' ').append(library ?: "[unknown]")
++    symbol?.let { append(" (").append(it).append('+').append(offset).append(')') }
++  }
++}
++
++private inline fun CodedInputStream.fields(read: (Int) -> Boolean) {
++  while (true) {
++    val tag = readTag()
++    if (tag == 0 || (!read(WireFormat.getTagFieldNumber(tag)) && !skipField(tag))) return
++  }
++}
++
++private inline fun CodedInputStream.message(read: () -> Unit) {
++  val limit = pushLimit(readRawVarint32())
++  try {
++    read()
++  } finally {
++    popLimit(limit)
++  }
++}
+diff --git a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/NativeCrashLog.kt b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/NativeCrashLog.kt
+index 1d1bc149844b754eb5de4ea887ad7fdfc2aec871..d6d693ee5aa644a906e606aceb997bdd2706bc2a 100644
+--- a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/NativeCrashLog.kt
++++ b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/NativeCrashLog.kt
+@@ -52,15 +52,7 @@ internal object NativeCrashLog {
+   /** Saves an uncaught exception before the process dies, then lets Android end it as usual. */
+   fun install(context: Context) {
+     val build = runningBuild(context)
+-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-      try {
+-        // Android hands this back with the process's exit record, for native crashes and ANRs.
+-        (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+-          ?.setProcessStateSummary(build.toByteArray())
+-      } catch (_: Exception) {
+-        // The exit record then carries no build, and the report names the build that reads it.
+-      }
+-    }
++    AndroidCrashStage.install(context, build)
+     try {
+       // Android keeps exits from before this version was installed; only later ones are this module's to report.
+       val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+@@ -76,6 +68,7 @@ internal object NativeCrashLog {
+       try {
+         val entry = describe(thread, throwable).putBuild(build)
+         entry.put("at", System.currentTimeMillis())
++        entry.put("stages", AndroidCrashStage.history())
+         if (isJsError(throwable)) entry.put("jsError", true)
+         // Not for long: an acknowledgement in flight on another thread must not hold up a dying process.
+         val locked =
+@@ -214,16 +207,26 @@ internal object NativeCrashLog {
+       .sortedBy { it.timestamp }
+       .take(MAX_EXITS)
+       .map { exit ->
+-        val build = exit.processStateSummary?.let { String(it) } ?: ""
++        val summary = exit.processStateSummary?.decodeToString().orEmpty().split('\n', limit = 2)
++        val stages = AndroidCrashStage.decodeHistory(summary.getOrElse(1) { "" })
+         val entry =
+           if (exit.reason == ApplicationExitInfo.REASON_ANR) {
+             JSONObject().put("kind", "anr").put("name", "ANR").put("stack", mainThreadFrames(exit))
+           } else {
+-            // No tombstone: it holds memory, which can hold what the user typed.
+-            JSONObject().put("kind", "native").put("name", "signal ${exit.status}")
++            val trace = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++              runCatching { exit.traceInputStream?.use(::readAndroidNativeTombstone) }.getOrNull()
++            } else null
++            val signal = trace?.signal?.takeIf { it > 0 } ?: exit.status.takeIf { it > 0 }
++            JSONObject().put("kind", "native")
++              .put("name", signal?.let { "signal $it" } ?: "native crash (signal unavailable)")
++              .put("signal", signal)
++              .put("signalCode", trace?.signalCode)
++              .put("stack", trace?.stack)
++              .put("thread", trace?.thread)
+           }
+         entry.put("message", exit.description ?: "").put("at", exit.timestamp)
+-          .put("ack", "$EXIT_ACK:${exit.timestamp}").putBuild(build)
++          .put("exitStatus", exit.status).put("stages", stages)
++          .put("ack", "$EXIT_ACK:${exit.timestamp}").putBuild(summary.first())
+       }
+   }
+ 
+diff --git a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/OrcaCrashCaptureModule.kt b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/OrcaCrashCaptureModule.kt
+index cfd66f9e4fcd8c96453f50a8b9c97b557f9acc73..8bb75303b7089e94289946209b86f3e96a9a1ff1 100644
+--- a/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/OrcaCrashCaptureModule.kt
++++ b/mobile/modules/orca-crash-capture/android/src/main/java/expo/modules/orcacrashcapture/OrcaCrashCaptureModule.kt
+@@ -9,8 +9,8 @@ class OrcaCrashCaptureModule : Module() {
+   override fun definition() = ModuleDefinition {
+     Name("OrcaCrashCapture")
+ 
+-    Function("pendingNativeCrashes") {
+-      val context = appContext.reactContext ?: return@Function "[]"
++    AsyncFunction("pendingNativeCrashesAsync") {
++      val context = appContext.reactContext ?: return@AsyncFunction "[]"
+       NativeCrashLog.pending(context.applicationContext)
+     }
+ 
+diff --git a/mobile/modules/orca-crash-capture/android/src/test/java/expo/modules/orcacrashcapture/AndroidNativeTombstoneTest.kt b/mobile/modules/orca-crash-capture/android/src/test/java/expo/modules/orcacrashcapture/AndroidNativeTombstoneTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..26bac8e088eacb44b4e07a1ee18279bc925297ae
+--- /dev/null
++++ b/mobile/modules/orca-crash-capture/android/src/test/java/expo/modules/orcacrashcapture/AndroidNativeTombstoneTest.kt
+@@ -0,0 +1,47 @@
++package expo.modules.orcacrashcapture
++
++import com.google.protobuf.CodedOutputStream
++import java.io.ByteArrayOutputStream
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Test
++
++class AndroidNativeTombstoneTest {
++  @Test fun retainsOnlyCrashThreadAndSignalFromSystemProto() {
++    val data = protobuf {
++      writeUInt32(6, 287)
++      writeByteArray(10, protobuf { writeInt32(1, 11); writeInt32(3, 1) })
++      writeString(14, "tskey-auth-neverIncludeAbortMessage")
++      writeByteArray(16, protobuf {
++        writeUInt32(1, 123)
++        writeByteArray(2, protobuf { writeString(2, "unrelated") })
++      })
++      writeByteArray(16, protobuf {
++        writeUInt32(1, 287)
++        writeByteArray(2, protobuf {
++          writeString(2, "pool-1-thread-1")
++          writeByteArray(4, protobuf {
++            writeUInt64(1, 99)
++            writeString(4, "runtime.cgocall")
++            writeString(6, "/data/app/private/liborca_tailnet.so")
++          })
++          writeString(5, "nodekey:raw-memory-fixture")
++        })
++      })
++      writeString(18, "log containing an auth token")
++    }
++    val trace = readAndroidNativeTombstone(data.inputStream())
++    assertEquals(11, trace.signal)
++    assertEquals(1, trace.signalCode)
++    assertEquals("pool-1-thread-1", trace.thread)
++    assertEquals("pc 63 liborca_tailnet.so (runtime.cgocall+0)", trace.stack)
++    assertFalse(trace.toString().contains("private"))
++    assertFalse(trace.toString().contains("secret", ignoreCase = true))
++  }
++
++  private fun protobuf(write: CodedOutputStream.() -> Unit): ByteArray {
++    val output = ByteArrayOutputStream()
++    CodedOutputStream.newInstance(output).apply { write(); flush() }
++    return output.toByteArray()
++  }
++}
+diff --git a/mobile/modules/orca-crash-capture/src/index.ts b/mobile/modules/orca-crash-capture/src/index.ts
+index 0be986d9e348182765b5dde135e2fe7ef38e577c..3ba3c820503391e241ed9d7cac76fff846b6a7f0 100644
+--- a/mobile/modules/orca-crash-capture/src/index.ts
++++ b/mobile/modules/orca-crash-capture/src/index.ts
+@@ -9,6 +9,10 @@ export type NativeCrashEntry = {
+   /** Frames only. Java frames may be R8 names; iOS frames are a binary and an offset. */
+   stack?: string
+   thread?: string
++  signal?: number
++  signalCode?: number
++  exitStatus?: number
++  stages?: string
+   /** The build that crashed, when the platform recorded it. */
+   appVersion?: string
+   appBuild?: string
+@@ -25,7 +29,8 @@ export type NativeCrashEntry = {
+ 
+ export type OrcaCrashCaptureModule = {
+   /** Crashes not yet acknowledged, oldest first, as a JSON array of NativeCrashEntry. */
+-  pendingNativeCrashes(): string
++  pendingNativeCrashes?(): string
++  pendingNativeCrashesAsync?(): Promise<string>
+   /** Forgets the entry with this `ack` and every entry listed before it. */
+   acknowledgeNativeCrashes(ack: string): void
+   /** Throws on the main thread, outside JS: for the crash test only. */
+diff --git a/mobile/modules/orca-tailscale/android/build.gradle b/mobile/modules/orca-tailscale/android/build.gradle
+index ce9af1ebeb03566a74091b65d09e0a1898a9fb17..9b84d3e86b3e713ce3da6f0cf8a5000c75663002 100644
+--- a/mobile/modules/orca-tailscale/android/build.gradle
++++ b/mobile/modules/orca-tailscale/android/build.gradle
+@@ -31,3 +31,7 @@ android {
+ }
+ 
+ tasks.named('preBuild').configure { dependsOn(buildGo) }
++
++dependencies {
++    implementation project(':orca-crash-capture')
++}
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+index 78125121024941678f372cc24d330c59b7304abc..8d8f71e648c9d2ecd094249f255448287b6d0bf0 100644
+--- a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+@@ -1,6 +1,9 @@
+ package expo.modules.orcatailnet
+ 
++import android.content.Context
+ import android.util.Base64
++import expo.modules.orcacrashcapture.AndroidCrashStage
++import expo.modules.orcacrashcapture.AndroidCrashStage.Stage
+ import expo.modules.kotlin.modules.Module
+ import expo.modules.kotlin.modules.ModuleDefinition
+ import org.json.JSONObject
+@@ -15,6 +18,7 @@ class OrcaTailnetModule : Module() {
+   private val readers = Executors.newCachedThreadPool()
+   private val sockets = ConcurrentHashMap<Int, Session>()
+   private var network: TailnetNetwork? = null
++  @Volatile private var nodeStarted = false
+ 
+   private class Session(val nativeId: Int) {
+     val writer = Executors.newSingleThreadExecutor()
+@@ -24,25 +28,79 @@ class OrcaTailnetModule : Module() {
+   @Synchronized
+   private fun stateDirectory(): String {
+     val context = checkNotNull(appContext.reactContext).applicationContext
+-    if (network == null) network = TailnetNetwork(context)
++    if (network == null) {
++      AndroidCrashStage.record(Stage.NETWORK)
++      network = TailnetNetwork(context)
++    }
+     return File(context.noBackupFilesDir, "orca-tailnet").absolutePath
+   }
+ 
++  @Synchronized
++  private fun status(): Map<String, String> {
++    val context = checkNotNull(appContext.reactContext).applicationContext
++    val guard = context.getSharedPreferences(STARTUP_PREFS, Context.MODE_PRIVATE)
++    val startup = !nodeStarted
++    if (startup) {
++      if (guard.getBoolean(STARTING, false)) return statusMap("RetryRequired")
++      // A native abort skips finally. The next launch can open diagnostics before retrying Go.
++      if (!guard.edit().putBoolean(STARTING, true).commit()) return unavailable()
++    }
++    try {
++      check(TailnetNative.ensureLoaded())
++      val directory = stateDirectory()
++      if (startup) AndroidCrashStage.record(Stage.START)
++      val report = JSONObject(TailnetNative.status(directory).decodeToString())
++      val state = report.getString("state")
++      if (startup) {
++        nodeStarted = state != "Unavailable"
++        AndroidCrashStage.record(if (nodeStarted) Stage.READY else Stage.START_FAILED)
++      }
++      return statusMap(state, report.optString("authUrl"), report.optString("node"))
++    } catch (_: LinkageError) {
++      return unavailable()
++    } catch (_: Exception) {
++      return unavailable()
++    } finally {
++      if (startup) guard.edit().remove(STARTING).commit()
++    }
++  }
++
++  @Synchronized
++  private fun allowStartupRetry() {
++    val context = checkNotNull(appContext.reactContext).applicationContext
++    context.getSharedPreferences(STARTUP_PREFS, Context.MODE_PRIVATE).edit().remove(STARTING).commit()
++  }
++
+   override fun definition() = ModuleDefinition {
+     Name("OrcaTailnet")
+     Events("tailnetSocket")
+ 
+-    AsyncFunction("status") {
+-      val status = JSONObject(TailnetNative.status(stateDirectory()).decodeToString())
+-      mapOf("state" to status.getString("state"), "authUrl" to status.optString("authUrl"),
+-        "node" to status.optString("node"))
+-    }
++    AsyncFunction("status") { status() }
++    AsyncFunction("allowStartupRetry") { allowStartupRetry() }
+ 
+-    Function("open") { id: Int, endpoint: String ->
++    AsyncFunction("open") { id: Int, endpoint: String ->
++      if (!nodeStarted) {
++        val result = status()
++        check(nodeStarted) {
++          if (result["state"] == "RetryRequired") "Retry built-in Tailscale from the connection settings"
++          else "Built-in Tailscale could not start"
++        }
++      }
+       val socket = Session(nextNativeId.incrementAndGet())
+-      TailnetNative.create(socket.nativeId)
++      try {
++        TailnetNative.create(socket.nativeId)
++      } catch (_: LinkageError) {
++        AndroidCrashStage.record(Stage.LOAD_FAILED)
++        socket.writer.shutdownNow()
++        throw IllegalStateException("Built-in Tailscale JNI is unavailable")
++      }
+       sockets[id] = socket
+-      readers.execute { receive(id, socket, endpoint) }
++      try {
++        readers.execute { receive(id, socket, endpoint) }
++      } catch (error: RejectedExecutionException) {
++        finish(id, socket, null)
++        throw error
++      }
+     }
+ 
+     Function("send") { id: Int, binary: Boolean, payload: String, bytes: Int ->
+@@ -50,11 +108,19 @@ class OrcaTailnetModule : Module() {
+       if (socket != null && !socket.closed.get()) {
+         try {
+           socket.writer.execute {
+-            val data = if (binary) Base64.decode(payload, Base64.NO_WRAP) else payload.toByteArray()
+-            if (!TailnetNative.write(socket.nativeId, if (binary) 2 else 1, data)) {
++            try {
++              val data = if (binary) Base64.decode(payload, Base64.NO_WRAP) else payload.toByteArray()
++              if (!TailnetNative.write(socket.nativeId, if (binary) 2 else 1, data)) {
++                finish(id, socket, 1006)
++              } else {
++                event(id, "sent", "bytes" to bytes)
++              }
++            } catch (_: LinkageError) {
++              failSocket(id, socket)
++              finish(id, socket, 1006)
++            } catch (_: Exception) {
++              failSocket(id, socket)
+               finish(id, socket, 1006)
+-            } else {
+-              event(id, "sent", "bytes" to bytes)
+             }
+           }
+         } catch (error: RejectedExecutionException) {
+@@ -64,10 +130,14 @@ class OrcaTailnetModule : Module() {
+     }
+ 
+     AsyncFunction("peerPath") { id: Int ->
+-      sockets[id]?.let { TailnetNative.path(it.nativeId).decodeToString() } ?: "unknown"
++      try {
++        sockets[id]?.let { TailnetNative.path(it.nativeId).decodeToString() } ?: "unknown"
++      } catch (_: LinkageError) {
++        "unknown"
++      }
+     }
+ 
+-    Function("close") { id: Int ->
++    AsyncFunction("close") { id: Int ->
+       sockets[id]?.let { finish(id, it, 1000) }
+     }
+ 
+@@ -83,12 +153,16 @@ class OrcaTailnetModule : Module() {
+ 
+   private fun receive(id: Int, socket: Session, endpoint: String) {
+     try {
+-      val error = TailnetNative.open(socket.nativeId, stateDirectory(), endpoint).decodeToString()
++      val directory = stateDirectory()
++      AndroidCrashStage.record(Stage.DIAL)
++      val error = TailnetNative.open(socket.nativeId, directory, endpoint).decodeToString()
+       if (error.isNotEmpty()) {
++        AndroidCrashStage.record(Stage.DIAL_FAILED)
+         if (!socket.closed.get()) event(id, "error", "message" to error)
+         return
+       }
+       if (socket.closed.get()) return
++      AndroidCrashStage.record(Stage.OPEN)
+       event(id, "open")
+       while (!socket.closed.get()) {
+         val frame = TailnetNative.read(socket.nativeId)
+@@ -103,8 +177,10 @@ class OrcaTailnetModule : Module() {
+           else -> return
+         }
+       }
++    } catch (_: LinkageError) {
++      failSocket(id, socket)
+     } catch (_: Exception) {
+-      if (!socket.closed.get()) event(id, "error", "message" to "Built-in Tailscale socket failed")
++      failSocket(id, socket)
+     } finally {
+       finish(id, socket, 1006)
+     }
+@@ -114,15 +190,35 @@ class OrcaTailnetModule : Module() {
+     if (!socket.closed.compareAndSet(false, true)) return
+     sockets.remove(id, socket)
+     socket.writer.shutdownNow()
+-    TailnetNative.close(socket.nativeId)
++    try {
++      TailnetNative.close(socket.nativeId)
++    } catch (_: LinkageError) {
++      AndroidCrashStage.record(Stage.LOAD_FAILED)
++    }
++    if (code == 1000) AndroidCrashStage.record(Stage.CLOSED)
+     if (code != null) event(id, "close", "code" to code)
+   }
+ 
++  private fun unavailable(): Map<String, String> {
++    AndroidCrashStage.record(Stage.START_FAILED)
++    return statusMap("Unavailable")
++  }
++
++  private fun statusMap(state: String, authUrl: String = "", node: String = "") =
++    mapOf("state" to state, "authUrl" to authUrl, "node" to node)
++
++  private fun failSocket(id: Int, socket: Session) {
++    AndroidCrashStage.record(Stage.DIAL_FAILED)
++    if (!socket.closed.get()) event(id, "error", "message" to "Built-in Tailscale socket failed")
++  }
++
+   private fun event(id: Int, type: String, vararg payload: Pair<String, Any>) {
+     sendEvent("tailnetSocket", mapOf("id" to id, "type" to type, *payload))
+   }
+ 
+   private companion object {
++    const val STARTUP_PREFS = "orca-tailnet-startup"
++    const val STARTING = "starting"
+     val nextNativeId = AtomicInteger()
+   }
+ }
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+index d703d558ee52dcce3688ad07a455aef9045a064b..e2fca33f5f2dd7d1f8c65c7a82251f49389b68f1 100644
+--- a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+@@ -1,7 +1,27 @@
+ package expo.modules.orcatailnet
+ 
++import expo.modules.orcacrashcapture.AndroidCrashStage
++import expo.modules.orcacrashcapture.AndroidCrashStage.Stage
++
+ internal object TailnetNative {
+-  init { System.loadLibrary("orca_tailnet") }
++  private var loadResult: Boolean? = null
++
++  @Synchronized
++  fun ensureLoaded(): Boolean {
++    loadResult?.let { return it }
++    AndroidCrashStage.record(Stage.LOAD)
++    val loaded = try {
++      System.loadLibrary("orca_tailnet")
++      true
++    } catch (_: LinkageError) {
++      false
++    } catch (_: SecurityException) {
++      false
++    }
++    loadResult = loaded
++    AndroidCrashStage.record(if (loaded) Stage.LOADED else Stage.LOAD_FAILED)
++    return loaded
++  }
+ 
+   external fun network(snapshot: ByteArray)
+   external fun status(directory: String): ByteArray
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt
+index 61aaa8bbd3e559a28968bf4bed2b64fa6a97bac5..32bf840fb9d9d983f872774748fcf9b6f59a3b39 100644
+--- a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNetwork.kt
+@@ -12,17 +12,29 @@ import java.util.Collections
+ internal class TailnetNetwork(context: Context) : AutoCloseable {
+   private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+   private val callback = object : ConnectivityManager.NetworkCallback() {
+-    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = publish()
+-    override fun onLost(network: Network) = publish()
++    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
++      refresh(linkProperties)
++    override fun onLost(network: Network) = refresh()
+   }
+ 
++  private val registered: Boolean
++
+   init {
+-    publish()
+-    connectivity.registerDefaultNetworkCallback(callback)
++    refresh()
++    registered = runCatching { connectivity.registerDefaultNetworkCallback(callback) }.isSuccess
+   }
+ 
+-  private fun publish() {
+-    val link = connectivity.activeNetwork?.let { connectivity.getLinkProperties(it) }
++  private fun refresh(properties: LinkProperties? = null) {
++    try {
++      publish(properties ?: connectivity.activeNetwork?.let { connectivity.getLinkProperties(it) })
++    } catch (_: LinkageError) {
++      // The state request reports a library-link failure to the UI.
++    } catch (_: Exception) {
++      // A revoked connectivity callback or disappearing interface must not kill its thread.
++    }
++  }
++
++  private fun publish(link: LinkProperties?) {
+     val interfaces = JSONArray()
+     val platformInterfaces = runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()) }
+       .getOrDefault(emptyList())
+@@ -45,5 +57,7 @@ internal class TailnetNetwork(context: Context) : AutoCloseable {
+     }.toString().toByteArray())
+   }
+ 
+-  override fun close() = connectivity.unregisterNetworkCallback(callback)
++  override fun close() {
++    if (registered) runCatching { connectivity.unregisterNetworkCallback(callback) }
++  }
+ }
+diff --git a/mobile/modules/orca-tailscale/native/android.go b/mobile/modules/orca-tailscale/native/android.go
+index 4f5056f589ef10255c2a00ca383996839ea9f373..7a5182bcf3f11a4ce2cc8838f95a0dd98df27740 100644
+--- a/mobile/modules/orca-tailscale/native/android.go
++++ b/mobile/modules/orca-tailscale/native/android.go
+@@ -97,7 +97,9 @@ func orca_status(dir *C.char) C.orca_bytes {
+ 		Node    string `json:"node,omitempty"`
+ 	}{State: "Unavailable"}
+ 	if node, err := startNode(C.GoString(dir)); err == nil {
+-		networkMonitor.Store(node.Sys().NetMon.Get())
++		if monitor, ok := node.Sys().NetMon.GetOK(); ok {
++			networkMonitor.Store(monitor)
++		}
+ 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+ 		defer cancel()
+ 		if client, err := node.LocalClient(); err == nil {
+@@ -133,7 +135,9 @@ func orca_open(id C.int, dir, endpoint *C.char) C.orca_bytes {
+ 		log.Printf("orca-tailnet: startup failed: %v", err)
+ 		return copyToNative([]byte("Could not start the built-in Tailscale node"))
+ 	}
+-	networkMonitor.Store(server.Sys().NetMon.Get())
++	if monitor, ok := server.Sys().NetMon.GetOK(); ok {
++		networkMonitor.Store(monitor)
++	}
+ 	return copyToNative([]byte(s.(*session).open(server, C.GoString(endpoint))))
+ }
+ 
+diff --git a/mobile/modules/orca-tailscale/native/tailnet.go b/mobile/modules/orca-tailscale/native/tailnet.go
+index 16ca76a44e360be75520bc95dd95baf9894413bc..8c0ab1a48af4edbe6c508085e8141262aedef488 100644
+--- a/mobile/modules/orca-tailscale/native/tailnet.go
++++ b/mobile/modules/orca-tailscale/native/tailnet.go
+@@ -3,6 +3,7 @@ package main
+ import (
+ 	"bytes"
+ 	"context"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"net/http"
+@@ -31,6 +32,11 @@ var (
+ 
+ func startNode(dir string) (*tsnet.Server, error) {
+ 	nodeOnce.Do(func() {
++		defer func() {
++			if failure := recover(); failure != nil {
++				nodeErr = fmt.Errorf("tsnet startup panic: %T", failure)
++			}
++		}()
+ 		if nodeErr = os.MkdirAll(dir, 0700); nodeErr != nil {
+ 			return
+ 		}
+@@ -129,7 +135,11 @@ func (s *session) open(server *tsnet.Server, endpoint string) string {
+ 	if ip.Is6() {
+ 		source = v6
+ 	}
+-	stack := server.Sys().Netstack.Get().(*netstack.Impl)
++	subsystem, _ := server.Sys().Netstack.GetOK()
++	stack, ok := subsystem.(*netstack.Impl)
++	if !ok || stack == nil {
++		return "Tailscale netstack is unavailable"
++	}
+ 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+ 		// Dial the selected peer through tsnet's stack even if the peer disappears mid-dial.
+ 		conn, err := stack.DialContextTCPWithBind(ctx, source, destination)
+diff --git a/mobile/scripts/build-tailscale-apk.sh b/mobile/scripts/build-tailscale-apk.sh
+index 1dbeae31801fcbe9cbe7bf5344c61bc82ef36cb3..eae9ae3c1923de4a60ef0981b77eb62a4e921ee4 100644
+--- a/mobile/scripts/build-tailscale-apk.sh
++++ b/mobile/scripts/build-tailscale-apk.sh
+@@ -37,7 +37,8 @@ pnpm exec expo prebuild --platform android --no-install --clean
+ )
+ 
+ version=$(node -p 'require("./app.json").expo.version')
+-apk="orca-tailscale-$version.apk"
++version_code=$(node -p 'require("./app.json").expo.android.versionCode')
++apk="orca-tailscale-$version-$version_code.apk"
+ built_apk="android/app/build/outputs/apk/release/app-release.apk"
+ "$sdk/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$built_apk"
+ mkdir -p "$output"
+diff --git a/mobile/src/diagnostics/crash/MobileCrashReportPrompt.tsx b/mobile/src/diagnostics/crash/MobileCrashReportPrompt.tsx
+index 2b5986baac27e342736d4517cdfc24758032737b..d776b2c1e1ede68c23cd75d3708a0c4ac15a1f5a 100644
+--- a/mobile/src/diagnostics/crash/MobileCrashReportPrompt.tsx
++++ b/mobile/src/diagnostics/crash/MobileCrashReportPrompt.tsx
+@@ -1,7 +1,8 @@
+ import { useCallback, useEffect, useRef, useState } from 'react'
+-import { AppState, Platform, Pressable, ScrollView, Text, View } from 'react-native'
++import { Alert, AppState, Platform, Pressable, ScrollView, Share, Text, View } from 'react-native'
+ import { ChevronDown, ChevronRight } from 'lucide-react-native'
+ import { useSafeAreaInsets } from 'react-native-safe-area-context'
++import { savedCrashRequests, shareMobileCrashReport } from './mobile-crash-share'
+ import { BottomDrawer } from '../../components/bottom-drawer/BottomDrawer'
+ import { MessageBox } from '../../components/composer-input/MessageBox'
+ import { groupFieldStylesSheet } from '../../components/composer-input/composer-input-styles'
+@@ -50,14 +51,16 @@ export function MobileCrashReportPrompt() {
+   // A sheet closed during a send hides at once; the send's answer then settles the report.
+   const sendInFlight = useRef(false)
+   const closedDuringSend = useRef(false)
+-  const askNext = useCallback((): void => {
++  const askNext = useCallback((showLatest = false): void => {
+     try {
+       // A launch in the background (a push, on iOS) shows no sheet; ask when someone is looking.
+       if (currentAppStateStatus() !== 'active') {
+         return
+       }
+       // One a failed send kept is not offered twice in a launch, and must not hold back the others.
+-      const next = mobileCrashStore.pending().find((saved) => !asked.current.has(saved.id))
++      const next = showLatest
++        ? mobileCrashStore.latest()
++        : mobileCrashStore.pending().find((saved) => !asked.current.has(saved.id))
+       if (!next || open.current || sendInFlight.current) {
+         return
+       }
+@@ -66,7 +69,7 @@ export function MobileCrashReportPrompt() {
+       keptForRetry.current = false
+       setReport(next)
+       setNotes('')
+-      setDetailsOpen(false)
++      setDetailsOpen(showLatest)
+       setFailed(false)
+       setVisible(true)
+     } catch (failure) {
+@@ -78,23 +81,35 @@ export function MobileCrashReportPrompt() {
+   useEffect(() => {
+     // A hold left by an earlier launch is a fault its page recovered from.
+     settleHeldPageCrashes(false)
+-    importNativeCrashes()
++    let active = true
++    const importAndOffer = () => {
++      void importNativeCrashes().then(() => {
++        if (active) {
++          askNext()
++        }
++      })
++    }
++    importAndOffer()
+     askNext()
+-    const unsubscribe = mobileCrashStore.subscribe(askNext)
++    const unsubscribe = mobileCrashStore.subscribe(() => askNext())
++    const unsubscribeSaved = savedCrashRequests.subscribe(() => askNext(true))
+     const appState = AppState.addEventListener('change', () => {
+       // iOS delivers a crash's diagnostics some time after launch; look again when the app comes forward.
+-      if (Platform.OS === 'ios' && currentAppStateStatus() === 'active') {
+-        importNativeCrashes()
++      if (currentAppStateStatus() === 'active') {
++        importAndOffer()
+       }
+       askNext()
+     })
+     return () => {
++      active = false
++      unsubscribeSaved()
+       unsubscribe()
+       appState.remove()
+     }
+   }, [askNext])
+ 
+   const contained = report ? isContainedMobileCrash(report) : false
++  const archived = Platform.OS === 'android' && report?.status !== 'pending'
+ 
+   // Asked once: a report the user closed the sheet on does not come back at the next launch.
+   const close = (): void => {
+@@ -152,9 +167,26 @@ export function MobileCrashReportPrompt() {
+       })
+   }
+ 
++  const share = () => {
++    if (report) {
++      void shareMobileCrashReport(
++        report,
++        t('crashReport.share', 'Share diagnostics'),
++        Share.share
++      ).catch(() => {
++        Alert.alert(t('crashReport.shareFailed', 'Couldn’t open the share sheet.'))
++      })
++    }
++  }
++
+   return (
+     <>
+-      <BottomDrawer visible={visible} onClose={close} onAfterClose={askNext} dismissible={!sending}>
++      <BottomDrawer
++        visible={visible}
++        onClose={close}
++        onAfterClose={() => askNext()}
++        dismissible={!sending}
++      >
+         {report ? (
+           <View>
+             <SheetHeader
+@@ -216,13 +248,24 @@ export function MobileCrashReportPrompt() {
+             ) : null}
+             {/* The two answers at the foot, as the desktop's dialog has them; a header has no room for the words. */}
+             <View style={styles.foot}>
+-              <SheetPrimaryButton
+-                label={t('crashReport.sendReport', 'Send report')}
+-                onPress={send}
+-                busy={sending}
+-              />
++              {Platform.OS === 'android' ? (
++                <SheetSecondaryButton
++                  label={t('crashReport.share', 'Share diagnostics')}
++                  onPress={share}
++                  disabled={sending}
++                />
++              ) : null}
++              {archived ? null : (
++                <SheetPrimaryButton
++                  label={t('crashReport.sendReport', 'Send report')}
++                  onPress={send}
++                  busy={sending}
++                />
++              )}
+               <SheetSecondaryButton
+-                label={t('crashReport.dontSend', 'Don’t send')}
++                label={
++                  archived ? t('common.close', 'Close') : t('crashReport.dontSend', 'Don’t send')
++                }
+                 onPress={dontSend}
+                 disabled={sending}
+               />
+diff --git a/mobile/src/diagnostics/crash/mobile-crash-capture.ts b/mobile/src/diagnostics/crash/mobile-crash-capture.ts
+index cbb64ec3451591318dcd7527ec623e4f0774ef7a..d870d0eb82c933cb495c2528353a576d7036ca8d 100644
+--- a/mobile/src/diagnostics/crash/mobile-crash-capture.ts
++++ b/mobile/src/diagnostics/crash/mobile-crash-capture.ts
+@@ -41,10 +41,21 @@ function environment(): MobileCrashEnvironment {
+ 
+ // Kept in two files, each headed by a revision number. A write replaces the staler file first, so
+ // whichever write fails or is cut short, one whole file is left: the new revision or the one before.
+-// In the cache directory, which no iCloud or Android backup copies: a report leaves the phone only when sent.
++// Android uses app-private files (backup is disabled). Older Android reports may still be in the cache.
++const reportNames = ['crash-reports.json', 'crash-reports.copy.json']
+ const reportFiles = (): File[] =>
+-  ['crash-reports.json', 'crash-reports.copy.json'].map((name) => new File(Paths.cache, name))
++  reportNames.map(
++    (name) => new File(Platform.OS === 'android' ? Paths.document : Paths.cache, name)
++  )
++const oldAndroidReportFiles = (): File[] =>
++  Platform.OS === 'android' ? reportNames.map((name) => new File(Paths.cache, name)) : []
+ 
++function newestRevision(revisions: (SavedRevision | null)[]): SavedRevision | null {
++  return revisions.reduce<SavedRevision | null>(
++    (newest, entry) => (entry && (!newest || entry.revision > newest.revision) ? entry : newest),
++    null
++  )
++}
+ type SavedRevision = { revision: number; text: string }
+ 
+ function savedRevision(file: File): SavedRevision | null {
+@@ -67,15 +78,18 @@ function savedRevision(file: File): SavedRevision | null {
+ export const mobileCrashStore = createMobileCrashStore({
+   file: {
+     read: () => {
+-      const [first, second] = reportFiles().map(savedRevision)
+-      return ((second?.revision ?? -1) > (first?.revision ?? -1) ? second : first)?.text ?? null
++      return (
++        newestRevision([...reportFiles(), ...oldAndroidReportFiles()].map(savedRevision))?.text ??
++        null
++      )
+     },
+     write: (text) => {
+       const files = reportFiles().map((file) => ({
+         file,
+         revision: savedRevision(file)?.revision ?? -1
+       }))
+-      const next = Math.max(...files.map(({ revision }) => revision)) + 1
++      const legacy = newestRevision(oldAndroidReportFiles().map(savedRevision))
++      const next = Math.max(legacy?.revision ?? -1, ...files.map(({ revision }) => revision)) + 1
+       const [stale, fresh] = files.sort((left, right) => left.revision - right.revision)
+       stale!.file.create({ intermediates: true, overwrite: true })
+       stale!.file.writeSync(`${next}\n${text}`)
+@@ -220,9 +234,21 @@ function isSavedJsFatal(entry: Record<string, unknown>, build: string | undefine
+  * comes forward. An entry is acknowledged only once its report is saved, so a failed save or a full
+  * store leaves it with native code for the next time.
+  */
+-export function importNativeCrashes(): void {
++let importingNativeCrashes: Promise<void> | undefined
++
++export function importNativeCrashes(): Promise<void> {
++  importingNativeCrashes ??= readNativeCrashes().finally(() => {
++    importingNativeCrashes = undefined
++  })
++  return importingNativeCrashes
++}
++
++async function readNativeCrashes(): Promise<void> {
+   try {
+-    const entries: unknown = JSON.parse(OrcaCrashCapture?.pendingNativeCrashes() ?? '[]')
++    const json = OrcaCrashCapture?.pendingNativeCrashesAsync
++      ? await OrcaCrashCapture.pendingNativeCrashesAsync()
++      : OrcaCrashCapture?.pendingNativeCrashes?.()
++    const entries: unknown = JSON.parse(json ?? '[]')
+     if (!Array.isArray(entries)) {
+       return
+     }
+@@ -250,7 +276,18 @@ export function importNativeCrashes(): void {
+                   text(entry.message)?.split(/\r?\n/, 1)[0]
+                 : crashMessageLine(entry.message, text(entry.name)),
+             native_stack: text(entry.stack),
+-            thread: text(entry.thread)
++            thread: text(entry.thread),
++            signal: typeof entry.signal === 'number' ? entry.signal : undefined,
++            signal_code: typeof entry.signalCode === 'number' ? entry.signalCode : undefined,
++            system_exit_status: typeof entry.exitStatus === 'number' ? entry.exitStatus : undefined,
++            recent_connection_stages: text(entry.stages),
++            process_exit_time:
++              typeof entry.at === 'number' &&
++              Number.isFinite(entry.at) &&
++              entry.at > 0 &&
++              entry.at < 10_000_000_000_000
++                ? new Date(entry.at).toISOString()
++                : undefined
+           }
+         })
+       }
+diff --git a/mobile/src/diagnostics/crash/mobile-crash-report.ts b/mobile/src/diagnostics/crash/mobile-crash-report.ts
+index 52e7aa17d3f95b5d5f69edf1446efe4bc08f9b68..cc561b4722b94a1265e8976621d74efae2468c39 100644
+--- a/mobile/src/diagnostics/crash/mobile-crash-report.ts
++++ b/mobile/src/diagnostics/crash/mobile-crash-report.ts
+@@ -87,7 +87,7 @@ export function mobileCrashBuild(
+ 
+ /** The text the user reads under Details and the one that is sent; same line labels as the desktop's. */
+ export function formatMobileCrashReportText(report: MobileCrashReport, notes?: string): string {
+-  return formatCrashReportTextWithHeader(
++  const formatted = formatCrashReportTextWithHeader(
+     [
+       `Report ID: ${report.id}`,
+       `Created: ${report.createdAt}`,
+@@ -103,4 +103,23 @@ export function formatMobileCrashReportText(report: MobileCrashReport, notes?: s
+     report,
+     notes
+   )
++  return report.platform === 'android' ? redactAndroidCrashText(formatted) : formatted
++}
++
++export function redactAndroidCrashText(value: string): string {
++  return value
++    .replace(/\borca:(?:\/|%2f){2}pair[^\s"'<>]*/gi, '[redacted-pairing-link]')
++    .replace(/\beyJ[A-Za-z0-9_+=/-]{28,}/g, '[redacted-code]')
++    .replace(
++      /\b(?:tskey-[a-z]+-|(?:nodekey|machinekey|mkey|discokey|privkey|nodeprivate|machineprivkey|nlpriv|nlpub)[:=])\s*[A-Za-z0-9_+=/-]+/gi,
++      '[redacted-tailscale-key]'
++    )
++    .replace(
++      /https?:\/\/[^\s"'<>]*(?:tailscale\.com|tailscale\.io)\/[^\s"'<>]*/gi,
++      '[redacted-tailscale-url]'
++    )
++    .replace(
++      /\b(pairing[ _-]?(?:code|ticket)|auth[ _-]?(?:url|key|token)|deviceToken|accessToken|refreshToken)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
++      '$1=[redacted]'
++    )
+ }
+diff --git a/mobile/src/diagnostics/crash/mobile-crash-share.ts b/mobile/src/diagnostics/crash/mobile-crash-share.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccf4d01a09e8a9ed4df3762225e033b435cf6551
+--- /dev/null
++++ b/mobile/src/diagnostics/crash/mobile-crash-share.ts
+@@ -0,0 +1,15 @@
++import { createListenerSet } from '../../../../src/shared/collections/listener-set'
++import { formatMobileCrashReportText, type MobileCrashReport } from './mobile-crash-report'
++
++export const savedCrashRequests = createListenerSet()
++
++export async function shareMobileCrashReport(
++  report: MobileCrashReport,
++  title: string,
++  share: (
++    content: { title: string; message: string },
++    options: { dialogTitle: string }
++  ) => Promise<unknown>
++): Promise<void> {
++  await share({ title, message: formatMobileCrashReportText(report) }, { dialogTitle: title })
++}
+diff --git a/mobile/src/diagnostics/crash/mobile-crash-store.test.ts b/mobile/src/diagnostics/crash/mobile-crash-store.test.ts
+index 5bdba8c4701890ae1c348fda740654eff0f27b47..35496aa7f1ea3a6107835a0bda59fddc6da4737a 100644
+--- a/mobile/src/diagnostics/crash/mobile-crash-store.test.ts
++++ b/mobile/src/diagnostics/crash/mobile-crash-store.test.ts
+@@ -187,3 +187,65 @@ describe('mobile crash reports', () => {
+     expect(store.takeNativeEcho(window)).toBe(false)
+   })
+ })
++
++it('reopens a dismissed Android report and shares a credential-free copy without consuming it', async () => {
++  const { shareMobileCrashReport } = await import('./mobile-crash-share')
++  let persisted: string | null = null
++  const deps = {
++    file: {
++      read: () => persisted,
++      write: (text: string) => {
++        persisted = text
++      }
++    },
++    environment: () => ({
++      appVersion: '0.0.84',
++      appBuild: '49',
++      platform: 'android' as const,
++      osRelease: '37',
++      device: 'fixture'
++    }),
++    newId: () => 'retained-report'
++  }
++  const firstLaunch = createMobileCrashStore(deps)
++  const pairingCode = btoa(
++    JSON.stringify({ endpoint: 'ws://100.70.40.5:6768', deviceToken: 'fixture-secret' })
++  )
++  const authKey = 'tskey-auth-fixtureSecret1234567890'
++  const nodeKey = 'nodekey:0123456789abcdef0123456789abcdef'
++  const loginSecret = 'login-fixture-secret'
++  firstLaunch.record({
++    source: 'mobile-native',
++    reason: 'native-crash',
++    processType: 'android',
++    details: {
++      native_stack: 'pc 14 liborca_tailnet.so (tailscale.com/tsnet.Start+9)',
++      signal: 11,
++      recent_connection_stages: 'ts-loaded > ts-start',
++      diagnostic_fixture: `orca://pair?code=${pairingCode} ${authKey} ${nodeKey} https://login.tailscale.com/a/${loginSecret}`
++    }
++  })
++  const coldStart = createMobileCrashStore(deps)
++  expect(coldStart.pending()[0]?.id).toBe('retained-report')
++  coldStart.dismiss('retained-report')
++  const reopened = createMobileCrashStore(deps)
++  const report = reopened.latest()
++  expect(reopened.pending()).toEqual([])
++  expect(report?.status).toBe('dismissed')
++  if (!report) {
++    throw new Error('The diagnostic could not be reopened')
++  }
++  const shared: string[] = []
++  await shareMobileCrashReport(report, 'Share diagnostics', async (content, options) => {
++    expect(options.dialogTitle).toBe('Share diagnostics')
++    shared.push(content.message)
++  })
++  expect(shared).toHaveLength(1)
++  const text = shared[0]!
++  expect(text).toContain('liborca_tailnet.so')
++  expect(text).toContain('ts-loaded > ts-start')
++  for (const secret of [pairingCode, authKey, nodeKey, loginSecret]) {
++    expect(text).not.toContain(secret)
++  }
++  expect(reopened.latest()?.id).toBe('retained-report')
++})
+diff --git a/mobile/src/diagnostics/crash/mobile-crash-store.ts b/mobile/src/diagnostics/crash/mobile-crash-store.ts
+index 78c4c1df9c8bb80dd7cd1924dec2704f19ea4643..65ccc44df586b809ba35206e986159017077b758 100644
+--- a/mobile/src/diagnostics/crash/mobile-crash-store.ts
++++ b/mobile/src/diagnostics/crash/mobile-crash-store.ts
+@@ -3,6 +3,7 @@ import {
+   isContainedMobileCrash,
+   mobileCrashBuild,
+   mobileCrashSignature,
++  redactAndroidCrashText,
+   type MobileCrashEnvironment,
+   type MobileCrashReport,
+   type MobileCrashReportInput
+@@ -44,6 +45,7 @@ export type MobileCrashStore = {
+   record: (input: MobileCrashReportInput, options?: { hold?: boolean }) => MobileCrashReport | null
+   /** Newest first, without the held ones. */
+   pending: () => MobileCrashReport[]
++  latest: () => MobileCrashReport | null
+   /**
+    * Ends every hold. With `offer`, the hold of the last held fault recorded (a repeat included) is
+    * offered if under two minutes old: it is the fault that just failed. The rest recovered and are
+@@ -144,9 +146,19 @@ export function createMobileCrashStore(deps: {
+ 
+   return {
+     record(input, options) {
+-      const details = sanitizeCrashReportDetails(input.details)
++      const environment = deps.environment()
++      const details = sanitizeCrashReportDetails(
++        environment.platform === 'android'
++          ? Object.fromEntries(
++              Object.entries(input.details).map(([key, value]) => [
++                key,
++                typeof value === 'string' ? redactAndroidCrashText(value) : value
++              ])
++            )
++          : input.details
++      )
+       const report: MobileCrashReport = {
+-        ...deps.environment(),
++        ...environment,
+         ...input.crashedBuild,
+         id: deps.newId(),
+         createdAt: (deps.now?.() ?? new Date()).toISOString(),
+@@ -210,6 +222,7 @@ export function createMobileCrashStore(deps: {
+       }
+       return report
+     },
++    latest: () => read().reports.find((report) => !report.held) ?? null,
+     pending: () => read().reports.filter((report) => report.status === 'pending' && !report.held),
+     settleHeld(offer) {
+       const file = read()
+diff --git a/mobile/src/i18n/locales/en.json b/mobile/src/i18n/locales/en.json
+index 094ac861506f90f861275cacdb6cf90ee7f65247..13d58b53905449749f84c2e8d9491d52560bc299 100644
+--- a/mobile/src/i18n/locales/en.json
++++ b/mobile/src/i18n/locales/en.json
+@@ -10579,6 +10579,10 @@
+     }
+   },
+   "crashReport": {
++    "share": "Share diagnostics",
++    "shareFailed": "Couldn’t open the share sheet.",
++    "viewSaved": "View crash diagnostics",
++    "noSaved": "No saved crash diagnostics.",
+     "sent": "Crash report sent.",
+     "uiErrorTitle": "Orca hit a recoverable UI error",
+     "closedTitle": "Orca closed unexpectedly",
+@@ -10668,6 +10672,10 @@
+     }
+   },
+   "tailnet": {
++    "retryStartup": "Retry built-in Tailscale",
++    "startupInterrupted": "The previous startup was interrupted.",
++    "relayDisabledForPairing": "This pairing connects with the built-in node.",
++    "standardPairingRelay": "Standard pairing can also connect via Orca Relay.",
+     "address": "Tailscale address",
+     "addressRequired": "Enter the computer’s Tailscale IP or full MagicDNS name.",
+     "approval": "Approve this device in the Tailscale admin console",
+diff --git a/mobile/src/i18n/locales/zh-Hant.json b/mobile/src/i18n/locales/zh-Hant.json
+index 0ae920cd3e505def275316bacee599b24cf3286b..895d372fde06b5c9c0e4a7147bfa2fcdd18c8bd3 100644
+--- a/mobile/src/i18n/locales/zh-Hant.json
++++ b/mobile/src/i18n/locales/zh-Hant.json
+@@ -10571,6 +10571,10 @@
+     }
+   },
+   "crashReport": {
++    "share": "分享診斷",
++    "shareFailed": "無法開啟系統分享面板。",
++    "viewSaved": "查看當機診斷",
++    "noSaved": "沒有已儲存的當機診斷。",
+     "sent": "已傳送當機報告。",
+     "uiErrorTitle": "Orca 遇到可復原的介面錯誤",
+     "closedTitle": "Orca 意外關閉",
+@@ -10660,6 +10664,10 @@
+     }
+   },
+   "tailnet": {
++    "retryStartup": "重試內建 Tailscale",
++    "startupInterrupted": "上次啟動中斷。",
++    "relayDisabledForPairing": "此配對透過內建 Tailscale 節點連線。",
++    "standardPairingRelay": "一般配對也可以透過 Orca Relay 連線。",
+     "address": "Tailscale 位址",
+     "addressRequired": "請輸入電腦的 Tailscale IP 或完整 MagicDNS 名稱。",
+     "approval": "請在 Tailscale 管理控制台核准此裝置",
+diff --git a/mobile/src/i18n/locales/zh.json b/mobile/src/i18n/locales/zh.json
+index 4d233e5595af7f23a3cfa505bfb9b0e0ab256ab2..9abbd549f5e3d15f5dd1632a5f8922dab10b2744 100644
+--- a/mobile/src/i18n/locales/zh.json
++++ b/mobile/src/i18n/locales/zh.json
+@@ -10579,6 +10579,10 @@
+     }
+   },
+   "crashReport": {
++    "share": "分享诊断",
++    "shareFailed": "无法打开系统分享面板。",
++    "viewSaved": "查看崩溃诊断",
++    "noSaved": "没有已保存的崩溃诊断。",
+     "sent": "已发送错误报告",
+     "uiErrorTitle": "Orca 遇到了可恢复的界面错误",
+     "closedTitle": "Orca 意外关闭",
+@@ -10668,6 +10672,10 @@
+     }
+   },
+   "tailnet": {
++    "retryStartup": "重试内置 Tailscale",
++    "startupInterrupted": "上次启动中断。",
++    "relayDisabledForPairing": "此配对通过内置 Tailscale 节点连接。",
++    "standardPairingRelay": "普通配对也可以通过 Orca Relay 连接。",
+     "address": "Tailscale 地址",
+     "addressRequired": "请输入电脑的 Tailscale IP 或完整 MagicDNS 名称。",
+     "approval": "请在 Tailscale 管理控制台批准此设备",
+diff --git a/mobile/src/navigation/use-pairing-links.ts b/mobile/src/navigation/use-pairing-links.ts
+index bdb3ec68b09644162b117181f8a69731029724e2..54991550c98560cd6c1f2b8f28e95f5b56b96392 100644
+--- a/mobile/src/navigation/use-pairing-links.ts
++++ b/mobile/src/navigation/use-pairing-links.ts
+@@ -1,8 +1,10 @@
++import { Platform } from 'react-native'
+ import { useEffect } from 'react'
+ import { useRouter } from 'expo-router'
+ import * as Linking from 'expo-linking'
+ import { parseConnectorLinkUrl } from '../../../src/shared/connectors/connector-return-link-url'
+ import { phoneAccount } from '../account/phone-account'
++import { pairingConfirmationRoute } from '../pairing/pairing-input-action'
+ import { extractPairingCodeFromUrl } from '../pairing/pairing'
+ import { consumeInitialLaunchIntent } from './initial-launch-intent'
+ import { parseBotLinkTarget } from '../bots/links/bot-link-target'
+@@ -27,8 +29,10 @@ export function usePairingLinks(): void {
+       }
+       const code = extractPairingCodeFromUrl(url)
+       if (code) {
+-        // Replace the camera's unmatched pair route so Back cannot reveal the router error.
+-        router.replace({ pathname: '/pair-confirm', params: { code } })
++        // Android's native intent redirect owns this route on cold and warm launches.
++        if (Platform.OS !== 'android') {
++          router.replace(pairingConfirmationRoute(code))
++        }
+         return
+       }
+       takeSignInReturn(url)
+diff --git a/mobile/src/pairing/pair-confirm-state.ts b/mobile/src/pairing/pair-confirm-state.ts
+index 948e96b475e70e18c2cb3addd39a661c1f3dab7f..55b8eae4beecd316d633e4f5390c34f997d8c554 100644
+--- a/mobile/src/pairing/pair-confirm-state.ts
++++ b/mobile/src/pairing/pair-confirm-state.ts
+@@ -29,3 +29,18 @@ export function resolvePairConfirmRouteState(
+ 
+   return { kind: 'ready', offer, errorMessage: '' }
+ }
++
++/** A selected built-in route cannot fall back to the system dialer while registration is pending. */
++export function pairingTransport(
++  offer: PairingOffer,
++  builtIn: boolean,
++  nodeRunning: boolean,
++  tailnetEndpoint: string | null
++): { offer: PairingOffer; builtIn: boolean } | null {
++  if (!builtIn) {
++    return { offer, builtIn }
++  }
++  return nodeRunning && tailnetEndpoint
++    ? { offer: { ...offer, endpoint: tailnetEndpoint }, builtIn }
++    : null
++}
+diff --git a/mobile/src/pairing/pairing-input-action.test.ts b/mobile/src/pairing/pairing-input-action.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddf6469118ed2fc7c72faa0f32ecc29fe8bf7d04
+--- /dev/null
++++ b/mobile/src/pairing/pairing-input-action.test.ts
+@@ -0,0 +1,72 @@
++import { expect, it } from 'vitest'
++import { planPairingInput } from './pairing-input-action'
++import { pairingTransport, resolvePairConfirmRouteState } from './pair-confirm-state'
++
++const translate = (_key: string, fallback: string) => fallback
++
++function codeFor(endpoint: string) {
++  return btoa(
++    JSON.stringify({
++      v: 2,
++      endpoint,
++      deviceToken: 'fixture-ticket',
++      publicKeyB64: btoa('a'.repeat(32))
++    })
++  ).replace(/=/g, '')
++}
++
++it('hands a first Android scan and both forms of paste to transport confirmation before dialing', () => {
++  const endpoint = 'ws://100.80.81.82:6768/rpc'
++  const code = codeFor(endpoint)
++  for (const [method, input] of [
++    ['qr', `orca://pair?code=${encodeURIComponent(code)}`],
++    ['qr', `orca://pair/#${code}`],
++    ['paste', `orca://pair?code=${encodeURIComponent(code)}`],
++    ['paste', code]
++  ] as const) {
++    const action = planPairingInput(input, method, 'android')
++    expect(action).toEqual({
++      kind: 'confirm',
++      route: { pathname: '/pair-confirm', params: { code } }
++    })
++    if (action.kind !== 'confirm') {
++      throw new Error('The scanner selected an automatic dial')
++    }
++    const state = resolvePairConfirmRouteState(action.route.params.code, translate)
++    expect(state.offer?.endpoint).toBe(endpoint)
++    expect(state.offer?.deviceToken).toBe('fixture-ticket')
++  }
++})
++
++it('preserves a standard LAN offer through confirmation and rejects unrelated QR links', () => {
++  const endpoint = 'ws://192.168.23.5:9876'
++  const code = codeFor(endpoint)
++  expect(planPairingInput('https://example.test/', 'qr', 'android')).toEqual({ kind: 'invalid' })
++  const action = planPairingInput(code, 'paste', 'android')
++  if (action.kind !== 'confirm') {
++    throw new Error('The scanner skipped confirmation')
++  }
++  expect(resolvePairConfirmRouteState(action.route.params.code, translate).offer?.endpoint).toBe(
++    endpoint
++  )
++  expect(planPairingInput(code, 'paste', 'ios')).toMatchObject({
++    kind: 'connect',
++    offer: { endpoint }
++  })
++})
++
++it('holds the first dial until the node is registered and keeps the LAN offer for standard pairing', () => {
++  const original = 'ws://192.168.23.5:9876'
++  const tailnet = 'ws://100.80.81.82:9876'
++  const offer = resolvePairConfirmRouteState(codeFor(original), translate).offer
++  if (!offer) {
++    throw new Error('Missing fixture')
++  }
++  expect(pairingTransport(offer, true, false, tailnet)).toBeNull()
++  expect(pairingTransport(offer, true, true, null)).toBeNull()
++  expect(pairingTransport(offer, true, true, tailnet)).toEqual({
++    offer: { ...offer, endpoint: tailnet },
++    builtIn: true
++  })
++  expect(pairingTransport(offer, false, false, null)).toEqual({ offer, builtIn: false })
++})
+diff --git a/mobile/src/pairing/pairing-input-action.ts b/mobile/src/pairing/pairing-input-action.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..62ac10d414986305eec7c1606fc5496c9fa472c0
+--- /dev/null
++++ b/mobile/src/pairing/pairing-input-action.ts
+@@ -0,0 +1,27 @@
++import type { PairingOffer } from '../../../src/shared/remote-runtime/pairing/mobile-relay-pairing-offer'
++import { decodePairingUrl, extractPairingCodeFromUrl, parsePairingCode } from './pairing'
++
++export function pairingConfirmationRoute(code: string) {
++  return { pathname: '/pair-confirm', params: { code } } as const
++}
++
++export function planPairingInput(
++  input: string,
++  source: 'qr' | 'paste',
++  platform: string
++):
++  | { kind: 'confirm'; route: ReturnType<typeof pairingConfirmationRoute> }
++  | { kind: 'connect'; offer: PairingOffer }
++  | { kind: 'invalid' } {
++  const offer = source === 'qr' ? decodePairingUrl(input) : parsePairingCode(input)
++  if (!offer) {
++    return { kind: 'invalid' }
++  }
++  if (platform === 'android') {
++    return {
++      kind: 'confirm',
++      route: pairingConfirmationRoute(extractPairingCodeFromUrl(input) ?? input.trim())
++    }
++  }
++  return { kind: 'connect', offer }
++}
+diff --git a/mobile/src/transport/tailscale/TailnetSettings.tsx b/mobile/src/transport/tailscale/TailnetSettings.tsx
+index 06f04d95caf56353f894e3124d921cc6109720f8..4e70337bfacddd982dff565eed2c5b85fa052b8f 100644
+--- a/mobile/src/transport/tailscale/TailnetSettings.tsx
++++ b/mobile/src/transport/tailscale/TailnetSettings.tsx
+@@ -1,5 +1,5 @@
+ import { useEffect, useState } from 'react'
+-import { Alert, Linking, Switch } from 'react-native'
++import { Alert, Linking, Platform, Switch } from 'react-native'
+ import { ListRow } from '../../components/list/ListGroup'
+ import { useMobileTranslation } from '../../i18n/use-mobile-translation'
+ import { SettingsNote, SettingsSection } from '../../settings/settings-screen-frame'
+@@ -47,25 +47,36 @@ export function TailnetSettings({
+   needsAddress: boolean
+ }) {
+   const t = useMobileTranslation()
+-  if (!androidTailnet) {
++  if (Platform.OS !== 'android') {
+     return null
+   }
+   const title = t('tailnet.builtIn', 'Built-in Tailscale')
+   const authUrl = status?.state === 'Running' ? '' : status?.authUrl
+   const [main, detail] = (() => {
+-    switch (status?.state) {
++    switch (androidTailnet ? status?.state : 'Unavailable') {
+       case 'Running':
+-        return [t('tailnet.connected', 'Tailnet connected'), status.node || undefined]
++        return [t('tailnet.connected', 'Tailnet connected'), status?.node || undefined]
+       case 'NeedsMachineAuth':
+         return [t('tailnet.approval', 'Approve this device in the Tailscale admin console')]
+       case 'NeedsLogin':
+         return [t('tailnet.needsSignIn', 'Tailscale sign-in required')]
++      case 'RetryRequired':
++        return [
++          t('tailnet.retryStartup', 'Retry built-in Tailscale'),
++          t('tailnet.startupInterrupted', 'The previous startup was interrupted.')
++        ]
+       case 'Unavailable':
+         return [t('tailnet.unavailable', 'Built-in Tailscale is unavailable')]
+       default:
+         return [t('tailnet.starting', 'Connecting to Tailscale…')]
+     }
+   })()
++  const retryStartup = status?.state === 'RetryRequired'
++  const onRetry = () => {
++    void androidTailnet?.allowStartupRetry().catch(() => {
++      Alert.alert(t('tailnet.unavailable', 'Built-in Tailscale is unavailable'))
++    })
++  }
+   async function openSignIn(url: string) {
+     try {
+       await Linking.openURL(url)
+@@ -96,8 +107,8 @@ export function TailnetSettings({
+           title={authUrl ? t('tailnet.signIn', 'Sign in to Tailscale') : main}
+           subtitle={detail}
+           wrapTitle
+-          onPress={authUrl ? () => void openSignIn(authUrl) : undefined}
+-          accent={Boolean(authUrl)}
++          onPress={authUrl ? () => void openSignIn(authUrl) : retryStartup ? onRetry : undefined}
++          accent={Boolean(authUrl) || retryStartup}
+         />
+       ) : null}
+     </SettingsSection>
+diff --git a/mobile/src/transport/tailscale/android-tailnet.ts b/mobile/src/transport/tailscale/android-tailnet.ts
+index 1f91d2a1bef52a3bc3a4bb96f6e7e494b7c35494..0b32b25cc30bd585b43ca88c195d8d189efe9e33 100644
+--- a/mobile/src/transport/tailscale/android-tailnet.ts
++++ b/mobile/src/transport/tailscale/android-tailnet.ts
+@@ -22,10 +22,11 @@ type SocketEvent = { id: number } & (
+ 
+ type TailnetModule = {
+   status(): Promise<TailnetStatus>
+-  open(id: number, endpoint: string): void
++  allowStartupRetry(): Promise<void>
++  open(id: number, endpoint: string): Promise<void>
+   send(id: number, binary: boolean, payload: string, bytes: number): void
+   peerPath(id: number): Promise<PeerPath>
+-  close(id: number): void
++  close(id: number): Promise<void>
+   addListener(event: 'tailnetSocket', callback: (event: SocketEvent) => void): EventSubscription
+ }
+ 
+@@ -65,26 +66,29 @@ export class AndroidTailnetSocket implements DirectRpcSocket {
+       }
+     })
+     queueMicrotask(() => {
+-      if (this.readyState !== WebSocket.CONNECTING) {
+-        return
+-      }
+-      try {
+-        if (!androidTailnet) {
+-          throw new Error('Built-in Tailscale is unavailable in this Android build')
+-        }
+-        androidTailnet.open(this.id, endpoint)
+-        this.started = true
+-      } catch {
+-        this.handleEvent({
+-          id: this.id,
+-          type: 'error',
+-          message: 'Could not open built-in Tailscale socket'
+-        })
+-        this.handleEvent({ id: this.id, type: 'close', code: 1006 })
++      if (this.readyState === WebSocket.CONNECTING) {
++        void this.open(endpoint)
+       }
+     })
+   }
+ 
++  private async open(endpoint: string): Promise<void> {
++    try {
++      if (!androidTailnet) {
++        throw new Error('Built-in Tailscale is unavailable in this Android build')
++      }
++      this.started = true
++      await androidTailnet.open(this.id, endpoint)
++    } catch {
++      this.handleEvent({
++        id: this.id,
++        type: 'error',
++        message: 'Could not open built-in Tailscale socket. Check its connection settings.'
++      })
++      this.handleEvent({ id: this.id, type: 'close', code: 1006 })
++    }
++  }
++
+   send(data: Parameters<WebSocket['send']>[0]): void {
+     if (!androidTailnet || this.readyState !== this.OPEN) {
+       throw new Error('Tailscale socket is closed')
+@@ -119,7 +123,7 @@ export class AndroidTailnetSocket implements DirectRpcSocket {
+     }
+     this.readyState = WebSocket.CLOSING
+     clearTimeout(this.pathTimer)
+-    androidTailnet?.close(this.id)
++    void androidTailnet?.close(this.id).catch(() => this.dispose())
+   }
+ 
+   private dispose(): void {
