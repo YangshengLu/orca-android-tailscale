@@ -1,0 +1,85 @@
+name: Build Android test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'patches/**'
+      - 'scripts/**'
+      - 'upstream.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_TOOLS: '37.0.0'
+      GOMAXPROCS: '4'
+      GRADLE_OPTS: '-Dorg.gradle.daemon=false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Reconstruct and verify the pinned Android sources
+        run: python3 scripts/replay.py --output source
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: source/mobile/modules/orca-tailscale/native/go.mod
+          cache: false
+
+      - name: Install pnpm and Android build tools
+        run: |
+          set -euo pipefail
+          pnpm_spec=$(node -p 'require("./source/mobile/package.json").packageManager.split("+")[0]')
+          [[ "$pnpm_spec" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --global "$pnpm_spec"
+          pnpm --version
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 \
+            'platforms;android-37' "build-tools;$BUILD_TOOLS" 'build-tools;36.0.0' \
+            'ndk;27.1.12297006' 'cmake;3.22.1'
+          df -h .
+
+      - name: Assemble APK with a disposable signing key
+        run: |
+          set -euo pipefail
+          test ! -e .workspace/android/signing
+          bash source/mobile/scripts/build-tailscale-apk.sh
+
+      - name: Check APK identity, native libraries, alignment and checksum
+        run: bash scripts/verify-apk.sh artifacts
+
+      - name: Upload test APK and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: orca-android-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/*.apk
+            artifacts/*.apk.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Explain the test signature
+        run: |
+          echo '### Test APK · disposable signature' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Each run signs with a fresh key. Use a spare device or a clean emulator. Keep your existing installation and its paired hosts.' >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          cat artifacts/*.apk.sha256 >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
