@@ -2,8 +2,7 @@ name: Follow upstream and publish Android releases
 
 on:
   schedule:
-    - cron: '17 1 * * *'
-    - cron: '17 8 * * *'
+    - cron: '17 1 * * *' # 09:17 Asia/Shanghai
   repository_dispatch:
     types: [release-pinned-android]
   workflow_dispatch:
@@ -11,8 +10,8 @@ on:
       upstream:
         description: Upstream to check
         type: choice
-        options: [orca, tailscale]
-        default: orca
+        options: [both, orca, tailscale]
+        default: both
       check_only:
         description: Check tags without changing the repository
         type: boolean
@@ -30,7 +29,7 @@ concurrency:
 
 env:
   BUILD_TOOLS: '37.0.0'
-  TARGET: ${{ (github.event_name == 'repository_dispatch' && 'pinned') || inputs.upstream || (github.event.schedule == '17 8 * * *' && 'tailscale') || 'orca' }}
+  TARGET: ${{ (github.event_name == 'repository_dispatch' && 'pinned') || inputs.upstream || 'both' }}
 
 jobs:
   resume:
@@ -58,6 +57,7 @@ jobs:
       actions: read
     outputs:
       changed: ${{ steps.update.outputs.changed }}
+      versions: ${{ steps.update.outputs.versions }}
       candidate: ${{ steps.files.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -67,9 +67,7 @@ jobs:
         run: python3 -B -m unittest discover -s automation
       - name: Check both sources on workflow changes
         if: github.event_name == 'push'
-        run: |
-          python3 -B automation/prepare.py orca --check
-          python3 -B automation/prepare.py tailscale --check
+        run: python3 -B automation/prepare.py both --check
       - name: Prepare an upstream update or an explicitly requested pinned release
         id: update
         if: github.event_name != 'push'
@@ -208,11 +206,13 @@ jobs:
           number=$(gh api "repos/$GH_REPO/issues?labels=needs-fix&state=open&per_page=100" |
             jq -r --arg title "$title" '[.[] | select(.user.login == "github-actions[bot]" and .title == $title and (has("pull_request") | not))][0].number // empty')
           if [[ -n "$failed" ]]; then
+            versions=$(jq -r '.prepare.outputs.versions // empty' <<<"$RESULTS")
+            body="Failed during $failed. ${versions:+$versions. }$url"
             gh label create needs-fix --color b60205 --description "Automatic update needs attention" --force
             if [[ -n "$number" ]]; then
-              gh issue comment "$number" --body "Failed during $failed. $url"
+              gh issue comment "$number" --body "$body"
             else
-              gh issue create --title "$title" --label needs-fix --body "Failed during $failed. $url"
+              gh issue create --title "$title" --label needs-fix --body "$body"
             fi
           elif [[ -n "$number" ]]; then
             gh issue close "$number" --comment "The automated check passed. $url"

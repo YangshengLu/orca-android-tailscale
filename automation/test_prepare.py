@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -30,7 +31,45 @@ f refs/tags/v1.14.0-rc1
                     prepare.rebuild(lock, invalid)
             build.assert_not_called()
             self.assertTrue(prepare.rebuild(lock, 8))
-            build.assert_called_once_with(lock, "pinned")
+            build.assert_called_once_with(lock)
+
+    def test_daily_update_builds_at_most_one_candidate(self):
+        for orca, tailscale, dry_run in (
+            (False, False, False), (True, False, False), (False, True, False),
+            (True, True, False), (True, True, True),
+        ):
+            with self.subTest(orca=orca, tailscale=tailscale, dry_run=dry_run), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                lock = {"orca": {"tag": "android-v1.0.0", "commit": "old"},
+                        "tailscale": "v1.2.0", "android": {"versionCode": 7}}
+                tags = [("android-v1.0.1" if orca else "android-v1.0.0", "new"),
+                        ("v1.2.1" if tailscale else "v1.2.0", "sha")]
+                with (mock.patch.object(prepare, "ROOT", root),
+                      mock.patch.dict(os.environ, GITHUB_OUTPUT=str(root / "output")),
+                      mock.patch.object(prepare, "latest", side_effect=tags) as latest,
+                      mock.patch.object(prepare, "apply_patches") as replay,
+                      mock.patch.object(prepare, "update_go") as go,
+                      mock.patch.object(prepare, "command", return_value="tree")):
+                    changed = prepare.prepare(lock, "both", dry_run)
+                self.assertEqual([c.args[0] for c in latest.call_args_list], [prepare.ORCA, prepare.TAILSCALE])
+                self.assertEqual(changed, (orca or tailscale) and not dry_run)
+                self.assertEqual(replay.call_count, int(changed))
+                self.assertEqual(go.call_count, int(changed and tailscale))
+                self.assertEqual(lock["android"]["versionCode"], 8 if changed else 7)
+                self.assertEqual(lock["orca"]["commit"], "new" if changed and orca else "old")
+                self.assertEqual(lock["tailscale"], "v1.2.1" if changed and tailscale else "v1.2.0")
+                self.assertEqual((root / "upstream.lock").exists(), changed)
+                for tag, _ in tags:
+                    self.assertIn(tag, (root / "output").read_text())
+
+    def test_second_lookup_failure_cannot_publish_a_partial_update(self):
+        lock = {"orca": {"tag": "android-v1.0.0"}, "tailscale": "v1.2.0"}
+        with mock.patch.object(prepare, "latest", side_effect=[("android-v1.0.1", "new"), OSError()]), \
+             mock.patch.object(prepare, "build_candidate") as build:
+            with self.assertRaises(OSError):
+                prepare.prepare(lock, "both")
+        build.assert_not_called()
+        self.assertEqual(lock["orca"]["tag"], "android-v1.0.0")
 
     def test_no_change(self):
         lock = {"orca": {"tag": "android-v1.2.3"}, "tailscale": "v1.2.4"}

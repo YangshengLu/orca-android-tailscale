@@ -1,4 +1,4 @@
-"""Prepare one upstream change. The build will replay it from scratch on a clean runner."""
+"""Prepare one Android build from all selected upstream changes. The build will replay it from scratch on a clean runner."""
 import argparse
 import json
 import os
@@ -62,25 +62,42 @@ def update_go(src, tag):
 
 
 def prepare(lock, target, dry_run=False):
-    old = lock["orca"]["tag"] if target == "orca" else lock["tailscale"]
-    repo, prefix = (ORCA, "android-v") if target == "orca" else (TAILSCALE, "v")
-    tag, sha = latest(repo, prefix, old)
-    print(f"{target}: pinned {old}, latest stable {tag}", flush=True)
-    if version(tag, prefix) <= version(old, prefix) or dry_run:
+    sources = {
+        "orca": (ORCA, "android-v", lock["orca"]["tag"]),
+        "tailscale": (TAILSCALE, "v", lock["tailscale"]),
+    }
+    updates = {}
+    versions = []
+    for name, (repo, prefix, old) in sources.items():
+        if target not in ("both", name):
+            continue
+        tag, sha = latest(repo, prefix, old)
+        print(f"{name}: pinned {old}, latest stable {tag}", flush=True)
+        versions.append(f"{name}: {old} → {tag}" if tag != old else f"{name}: {old} (unchanged)")
+        if version(tag, prefix) > version(old, prefix):
+            updates[name] = (tag, sha)
+
+    # Make both versions available to the failure report even if patch replay fails.
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("versions=" + ", ".join(versions), file=output)
+    if not updates or dry_run:
         return False
-    if target == "orca":
+
+    if "orca" in updates:
+        tag, sha = updates["orca"]
         lock["orca"].update(tag=tag, commit=sha)
-    else:
-        lock["tailscale"] = tag
-    return build_candidate(lock, target)
+    if "tailscale" in updates:
+        lock["tailscale"] = updates["tailscale"][0]
+    return build_candidate(lock, refresh_go="tailscale" in updates)
 
 
-def build_candidate(lock, target):
+def build_candidate(lock, *, refresh_go=False):
     lock["android"]["versionCode"] += 1
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "source"
         apply_patches(src, None, lock)
-        if target == "tailscale":
+        if refresh_go:
             update_go(src, lock["tailscale"])
         lock["patchedTree"] = command("git", "write-tree", cwd=src)
     (ROOT / "upstream.lock").write_text(json.dumps(lock, indent=2) + "\n")
@@ -90,12 +107,12 @@ def build_candidate(lock, target):
 def rebuild(lock, requested_code):
     check(requested_code == lock["android"]["versionCode"] + 1,
           "Requested build must be the next Android versionCode")
-    return build_candidate(lock, "pinned")
+    return build_candidate(lock)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["orca", "tailscale", "pinned"])
+    parser.add_argument("target", choices=["both", "orca", "tailscale", "pinned"])
     parser.add_argument("--check", action="store_true", help="Only query upstream tags")
     parser.add_argument("--code", type=int, help="Next build number for a pinned release")
     args = parser.parse_args()
