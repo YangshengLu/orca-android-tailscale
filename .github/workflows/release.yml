@@ -1,0 +1,184 @@
+name: Follow upstream and publish Android releases
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: Upstream to check
+        type: choice
+        options: [orca, tailscale]
+        default: orca
+      check_only:
+        description: Check tags without changing the repository
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml', 'automation/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-upstream-release
+  cancel-in-progress: false
+
+env:
+  BUILD_TOOLS: '37.0.0'
+  TARGET: ${{ inputs.upstream || (github.event.schedule == '17 8 * * *' && 'tailscale') || 'orca' }}
+
+jobs:
+  prepare:
+    if: github.repository == 'YangshengLu/orca-android-tailscale' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      candidate: ${{ steps.files.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test stable version selection and replay
+        run: python3 -B -m unittest discover -s automation
+      - name: Check both sources on workflow changes
+        if: github.event_name == 'push'
+        run: |
+          python3 -B automation/prepare.py orca --check
+          python3 -B automation/prepare.py tailscale --check
+      - name: Prepare a candidate only for a newer stable tag
+        id: update
+        if: github.event_name != 'push'
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: |
+          args=()
+          if [[ "$CHECK_ONLY" == true ]]; then args+=(--check); fi
+          python3 -B automation/prepare.py "$TARGET" "${args[@]}"
+      - name: Require the production environment restricted to main
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          env_api="repos/$GITHUB_REPOSITORY/environments/production"
+          gh api "$env_api" | jq -e '.deployment_branch_policy.custom_branch_policies == true and
+            ([.protection_rules[] | select(.type == "required_reviewers" or .type == "wait_timer")] | length == 0)'
+          gh api "$env_api/deployment-branch-policies" | jq -e '.total_count == 1 and
+            .branch_policies[0].name == "main" and .branch_policies[0].type == "branch"'
+      - name: Save candidate inputs
+        id: files
+        if: steps.update.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            upstream.lock
+            patches/0001-android-tsnet.patch
+          retention-days: 3
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      candidate: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+
+  sign:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    outputs:
+      signed: ${{ steps.files.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.candidate }}
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: orca-android-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts
+      - name: Inspect the test APK on the clean runner
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS"
+          bash scripts/verify-apk.sh artifacts
+      - name: Sign the verified APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: bash automation/sign.sh
+      - name: Verify release signature and contents
+        run: bash automation/check-release.sh
+      - name: Pass the signed APK to the publisher
+        id: files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            signed/*.apk
+            signed/*.apk.sha256
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.candidate }}
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signed }}
+          merge-multiple: true
+          path: signed
+      - name: Recheck the exact files to publish
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS"
+          bash automation/check-release.sh
+      - name: Fast-forward main and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash automation/publish.sh
+
+  report:
+    needs: [prepare, build, sign, publish]
+    if: failure() && github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Report failed upgrades once per upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Android update failed ($TARGET)"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh label create needs-fix --color b60205 --description "Automatic update needs attention" --force
+          number=$(gh issue list --label needs-fix --state open --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "$url"
+          else
+            gh issue create --title "$title" --label needs-fix --body "$url"
+          fi
