@@ -72,24 +72,39 @@ def prepare(lock, target, dry_run=False):
         lock["orca"].update(tag=tag, commit=sha)
     else:
         lock["tailscale"] = tag
+    return build_candidate(lock, target)
+
+
+def build_candidate(lock, target):
     lock["android"]["versionCode"] += 1
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "source"
         apply_patches(src, None, lock)
         if target == "tailscale":
-            update_go(src, tag)
+            update_go(src, lock["tailscale"])
         lock["patchedTree"] = command("git", "write-tree", cwd=src)
     (ROOT / "upstream.lock").write_text(json.dumps(lock, indent=2) + "\n")
     return True
 
 
+def rebuild(lock, requested_code):
+    check(requested_code == lock["android"]["versionCode"] + 1,
+          "Requested build must be the next Android versionCode")
+    return build_candidate(lock, "pinned")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["orca", "tailscale"])
+    parser.add_argument("target", choices=["orca", "tailscale", "pinned"])
     parser.add_argument("--check", action="store_true", help="Only query upstream tags")
+    parser.add_argument("--code", type=int, help="Next build number for a pinned release")
     args = parser.parse_args()
     lock = json.loads((ROOT / "upstream.lock").read_text())
-    changed = prepare(lock, args.target, args.check)
+    if args.target == "pinned":
+        check(not args.check, "A pinned rebuild requires an explicit release request")
+        changed = rebuild(lock, args.code)
+    else:
+        changed = prepare(lock, args.target, args.check)
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"changed={str(changed).lower()}", file=output)

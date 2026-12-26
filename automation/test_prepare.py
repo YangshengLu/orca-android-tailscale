@@ -22,6 +22,16 @@ f refs/tags/v1.14.0-rc1
             with self.assertRaises(SystemExit):
                 prepare.latest("repo", "v", "v1.0.0")
 
+    def test_pinned_release_requires_exact_next_code(self):
+        lock = {"android": {"versionCode": 7}}
+        with mock.patch.object(prepare, "build_candidate", return_value=True) as build:
+            for invalid in (None, 7, 9):
+                with self.assertRaises(SystemExit):
+                    prepare.rebuild(lock, invalid)
+            build.assert_not_called()
+            self.assertTrue(prepare.rebuild(lock, 8))
+            build.assert_called_once_with(lock, "pinned")
+
     def test_no_change(self):
         lock = {"orca": {"tag": "android-v1.2.3"}, "tailscale": "v1.2.4"}
         with mock.patch.object(prepare, "latest", return_value=("android-v1.2.3", "a")):

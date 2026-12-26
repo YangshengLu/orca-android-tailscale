@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: '17 1 * * *'
     - cron: '17 8 * * *'
+  repository_dispatch:
+    types: [release-pinned-android]
   workflow_dispatch:
     inputs:
       upstream:
@@ -28,7 +30,7 @@ concurrency:
 
 env:
   BUILD_TOOLS: '37.0.0'
-  TARGET: ${{ inputs.upstream || (github.event.schedule == '17 8 * * *' && 'tailscale') || 'orca' }}
+  TARGET: ${{ (github.event_name == 'repository_dispatch' && 'pinned') || inputs.upstream || (github.event.schedule == '17 8 * * *' && 'tailscale') || 'orca' }}
 
 jobs:
   resume:
@@ -42,7 +44,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Recover an interrupted publication on main
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.check_only)
+        if: github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && !inputs.check_only)
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash automation/resume.sh
@@ -68,12 +70,19 @@ jobs:
         run: |
           python3 -B automation/prepare.py orca --check
           python3 -B automation/prepare.py tailscale --check
-      - name: Prepare a candidate only for a newer stable tag
+      - name: Prepare an upstream update or an explicitly requested pinned release
         id: update
         if: github.event_name != 'push'
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
+          REQUEST_SHA: ${{ github.event.client_payload.sha }}
+          REQUEST_CODE: ${{ github.event.client_payload.versionCode }}
         run: |
+          if [[ "$TARGET" == pinned ]]; then
+            [[ "$REQUEST_SHA" == "$GITHUB_SHA" && "$REQUEST_CODE" =~ ^[0-9]+$ ]] || exit 1
+            python3 -B automation/prepare.py pinned --code "$REQUEST_CODE"
+            exit
+          fi
           args=()
           if [[ "$CHECK_ONLY" == true ]]; then args+=(--check); fi
           python3 -B automation/prepare.py "$TARGET" "${args[@]}"
@@ -180,7 +189,7 @@ jobs:
     needs: [resume, prepare, build, sign, publish]
     if: >-
       !cancelled() && github.repository == 'YangshengLu/orca-android-tailscale' &&
-      github.ref == 'refs/heads/main' && (github.event_name == 'schedule' ||
+      github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' ||
       (github.event_name == 'workflow_dispatch' && !inputs.check_only))
     runs-on: ubuntu-24.04
     permissions:
