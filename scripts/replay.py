@@ -15,8 +15,7 @@ def check(ok, message):
         raise SystemExit(message)
 
 
-def replay(dest, upstream):
-    lock = json.loads((ROOT / "upstream.lock").read_text())
+def apply_patches(dest, upstream, lock):
     base = lock["orca"]
     check(re.fullmatch(r"android-v\d+\.\d+\.\d+", base["tag"]), "Invalid Android tag")
     check(base["repository"] == "https://github.com/stablyai/orca.git", "Unexpected upstream")
@@ -39,7 +38,20 @@ def replay(dest, upstream):
         check(patch.name.startswith(f"{number:04d}-"), f"Unexpected order: {patch.name}")
         print(f"Applying {patch.name}", flush=True)
         git("apply", "--index", "--whitespace=error", str(patch))
-    tree = git("write-tree")
+    # Upstream also bumps this value on each Android release. Keep our own sequence.
+    path = dest / "mobile/app.json"
+    text, count = re.subn(r'("versionCode"\s*:\s*)\d+',
+                          lambda m: m[1] + str(lock["android"]["versionCode"]), path.read_text())
+    check(count == 1, "Expected one Android versionCode")
+    path.write_text(text)
+    git("add", "mobile/app.json")
+
+
+def replay(dest, upstream):
+    lock = json.loads((ROOT / "upstream.lock").read_text())
+    base = lock["orca"]
+    apply_patches(dest, upstream, lock)
+    tree = subprocess.check_output(["git", "-C", dest, "write-tree"], text=True).strip()
     check(tree == lock["patchedTree"], f"Unexpected source tree: {tree}")
     mobile = dest / "mobile"
     app = json.loads((mobile / "app.json").read_text())["expo"]

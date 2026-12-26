@@ -5,19 +5,6 @@ Subject: [PATCH] Confirm Android pairing before dialing and retain shareable
  crash diagnostics
 
 
-diff --git a/mobile/app.json b/mobile/app.json
-index 17593040d4c393f61aa139eb7447937c853d6cb0..9a28e1a52cc453e1224d8b5f5d7429c8d6b6474f 100644
---- a/mobile/app.json
-+++ b/mobile/app.json
-@@ -92,7 +92,7 @@
-         "android.permission.USE_FINGERPRINT"
-       ],
-       "package": "dev.orca.app",
--      "versionCode": 48,
-+      "versionCode": 49,
-       "googleServicesFile": "./google-services.json"
-     },
-     "plugins": [
 diff --git a/mobile/app/+native-intent.tsx b/mobile/app/+native-intent.tsx
 index 965d9aeef3e06e556cc96dfde829d45c6b5c184d..90117df4c0cdd1f25eb7b2b6f5169609e003ae41 100644
 --- a/mobile/app/+native-intent.tsx
