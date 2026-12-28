@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '17 1 * * *' # 09:17 Asia/Shanghai
   repository_dispatch:
-    types: [release-pinned-android]
+    types: [release-pinned-android, update-android-upstreams]
   workflow_dispatch:
     inputs:
       upstream:
@@ -29,7 +29,7 @@ concurrency:
 
 env:
   BUILD_TOOLS: '37.0.0'
-  TARGET: ${{ (github.event_name == 'repository_dispatch' && 'pinned') || inputs.upstream || 'both' }}
+  TARGET: ${{ (github.event_name == 'repository_dispatch' && github.event.action == 'release-pinned-android' && 'pinned') || inputs.upstream || 'both' }}
 
 jobs:
   resume:
@@ -76,8 +76,11 @@ jobs:
           REQUEST_SHA: ${{ github.event.client_payload.sha }}
           REQUEST_CODE: ${{ github.event.client_payload.versionCode }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            [[ "$REQUEST_SHA" == "$GITHUB_SHA" ]] || exit 1
+          fi
           if [[ "$TARGET" == pinned ]]; then
-            [[ "$REQUEST_SHA" == "$GITHUB_SHA" && "$REQUEST_CODE" =~ ^[0-9]+$ ]] || exit 1
+            [[ "$REQUEST_CODE" =~ ^[0-9]+$ ]] || exit 1
             python3 -B automation/prepare.py pinned --code "$REQUEST_CODE"
             exit
           fi
