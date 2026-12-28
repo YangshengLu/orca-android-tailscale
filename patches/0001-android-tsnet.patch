@@ -58,7 +58,7 @@ index 5aabf029f1451fce89d938a83a1983349678da7a..87c9fca65eeedb91fafdcb19fdc81bd6
  import {
    useForgetHostClient,
    useHostClient,
-@@ -58,6 +60,8 @@ export default function EditHostScreen() {
+@@ -58,5 +60,7 @@ export default function EditHostScreen() {
    const [loadError, setLoadError] = useState<string | null>(null)
    const [name, setName] = useState('')
    const [address, setAddress] = useState('')
@@ -66,7 +66,6 @@ index 5aabf029f1451fce89d938a83a1983349678da7a..87c9fca65eeedb91fafdcb19fdc81bd6
 +  const tailnetStatus = useTailnetStatus(builtInTailscale)
    const [saveError, setSaveError] = useState<string | null>(null)
    const [saving, setSaving] = useState(false)
-   const [confirmRemove, setConfirmRemove] = useState(false)
 @@ -91,6 +95,7 @@ export default function EditHostScreen() {
          // The field edits the phone's override; an empty field means "use the desktop's name".
          setName(found.personalName ?? '')
@@ -1937,7 +1936,7 @@ diff --git a/mobile/src/transport/connection/host-logical-client.ts b/mobile/src
 index 9809f9359555a5ee47136dbdf385f0f85f082da0..4b47f925bac56bb5c065877df07af25929d6a6b0 100644
 --- a/mobile/src/transport/connection/host-logical-client.ts
 +++ b/mobile/src/transport/connection/host-logical-client.ts
-@@ -28,11 +28,13 @@ export function openHostLogicalClient(
+@@ -28,10 +28,12 @@ export function openHostLogicalClient(
  ): RpcClient {
    // Keep app-visible RPC/subscription identity stable while replacing physical sockets.
    // Web runs no relay supervisor, so it must keep dialing whatever endpoint it has.
@@ -1951,7 +1950,6 @@ index 9809f9359555a5ee47136dbdf385f0f85f082da0..4b47f925bac56bb5c065877df07af259
 +          builtInTailscale,
            hostId: host.id,
            previouslyConnected: options?.previouslyConnected,
-           prepareDeviceKeyAuth:
 @@ -53,9 +55,11 @@ export function openHostLogicalClient(
  
    setHostReachesOffLan(host.id, host.relay !== undefined || isTailscaleEndpoint(host.endpoint))
@@ -2014,8 +2012,7 @@ diff --git a/mobile/src/transport/rpc/direct-rpc-connect.ts b/mobile/src/transpo
 index b5af010f00d008e36173250f142d3cfb54d66e6d..5833253754d092105611a92354d1665ecc3d8933 100644
 --- a/mobile/src/transport/rpc/direct-rpc-connect.ts
 +++ b/mobile/src/transport/rpc/direct-rpc-connect.ts
-@@ -5,6 +5,7 @@ import type { PrepareMobileDeviceKeyAuth } from '../encryption/mobile-device-key
- import type { RpcClient } from './rpc-client-contract'
+@@ -6,5 +6,6 @@
  
  export type ConnectOptions = {
 +  builtInTailscale?: boolean
@@ -2123,15 +2120,13 @@ index b67ad6bc6d0292d0a1ce78195af3279f7e01d4c7..e5d52789a59cadd2b85d0a95cbd29e93
    getState: () => ConnectionState
    getReconnectAttempt: () => number
    isIntentionallyClosed: () => boolean
-@@ -45,7 +48,7 @@ type SocketSessionOptions = {
+@@ -45,5 +48,5 @@ type SocketSessionOptions = {
  }
  
  export class RpcClientSocketSession {
 -  readonly socket: WebSocket
 +  readonly socket: DirectRpcSocket
    readonly constructedAt = Date.now()
-   private framing: DirectSocketFraming | null = null
-   // Why: chosen when the socket opens, so a latch recorded while it was dialing applies.
 @@ -57,7 +60,9 @@ export class RpcClientSocketSession {
    private readonly deadlines: RpcSocketDeadlineTimers
  
