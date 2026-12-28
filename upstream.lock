@@ -1,13 +1,13 @@
 {
   "orca": {
     "repository": "https://github.com/stablyai/orca.git",
-    "tag": "android-v0.0.84",
-    "commit": "1a03b6976ee3ee7cf7e5e4734f8ba368c700753f"
+    "tag": "android-v0.0.86",
+    "commit": "17b94fef8bd4719041f6dd8d9d2ad0b43e8c8dcb"
   },
   "tailscale": "v1.106.8",
   "android": {
     "package": "dev.orca.app.tailscale",
-    "versionCode": 50
+    "versionCode": 51
   },
-  "patchedTree": "01bfd08bf19943dac6d532bf1490d43eb094f058"
+  "patchedTree": "97bf520809baafca54859e391577d14c3832bd94"
 }
