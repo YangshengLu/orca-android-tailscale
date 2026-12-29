@@ -46,6 +46,8 @@
 
 如果你的网络启用了设备审批，首次登录后还需要管理员在 Tailscale 控制台批准这台设备。
 
+在 Tailscale 的设备列表中，内置节点的名称来自 Android 设备名称。例如，`Pixel 9 Pro` 会显示为 `orca-pixel-9-pro`。读取不到设备名称时，Orca 会使用机型。修改设备名称后，完全退出并重新打开 Orca 即可更新。若已在 Tailscale 控制台手动命名，控制台会保留该名称。
+
 ## 连接与诊断
 
 在主机的「连接日志」中，查看最近一条 `Built-in Tailscale peer path` 记录。

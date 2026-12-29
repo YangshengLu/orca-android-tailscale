@@ -45,6 +45,8 @@
 4. Tap **Sign in to Tailscale** and join the same Tailscale network (tailnet) as your computer. If your tailnet requires device approval, ask an admin to approve the new node in the Tailscale admin console.
 5. When you see **Tailnet connected**, tap **Pair**.
 
+The built-in node uses your Android device name in Tailscale. For example, `Pixel 9 Pro` appears as `orca-pixel-9-pro`. Orca falls back to the device model if it can't read the name. After renaming your device, close Orca completely and reopen it. A name you set manually in the Tailscale admin console takes precedence.
+
 ## Connection details and diagnostics
 
 Open the computer’s **Connection log** and look for the latest `Built-in Tailscale peer path` entry.

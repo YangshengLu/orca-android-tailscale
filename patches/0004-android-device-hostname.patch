@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: YangshengLu <4264470+YangshengLu@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:03:58 +0800
+Subject: [PATCH] Derive the built-in Tailscale hostname from the Android
+ device name
+
+
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+index 8d8f71e648c9d2ecd094249f255448287b6d0bf0..9044fb419b0ad8c37d70f4157001ffd1d601a1c1 100644
+--- a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/OrcaTailnetModule.kt
+@@ -1,6 +1,9 @@
+ package expo.modules.orcatailnet
+ 
+ import android.content.Context
++import android.icu.text.Transliterator
++import android.os.Build
++import android.provider.Settings
+ import android.util.Base64
+ import expo.modules.orcacrashcapture.AndroidCrashStage
+ import expo.modules.orcacrashcapture.AndroidCrashStage.Stage
+@@ -20,6 +23,18 @@ class OrcaTailnetModule : Module() {
+   private var network: TailnetNetwork? = null
+   @Volatile private var nodeStarted = false
+ 
++  // The node lives for the process lifetime. Keep its state independent of the advertised name.
++  private val deviceName by lazy {
++    val resolver = checkNotNull(appContext.reactContext).contentResolver
++    val name = runCatching { Settings.Global.getString(resolver, Settings.Global.DEVICE_NAME) }
++      .getOrNull().orEmpty().trim()
++    val latin = if (Build.VERSION.SDK_INT >= 29 && name.any { it.code > 127 }) {
++      runCatching { Transliterator.getInstance("Any-Latin; Latin-ASCII").transliterate(name) }
++        .getOrDefault(name)
++    } else name
++    latin.takeIf { it.contains(Regex("[a-zA-Z0-9]")) } ?: Build.MODEL.orEmpty()
++  }
++
+   private class Session(val nativeId: Int) {
+     val writer = Executors.newSingleThreadExecutor()
+     val closed = AtomicBoolean()
+@@ -49,7 +64,7 @@ class OrcaTailnetModule : Module() {
+       check(TailnetNative.ensureLoaded())
+       val directory = stateDirectory()
+       if (startup) AndroidCrashStage.record(Stage.START)
+-      val report = JSONObject(TailnetNative.status(directory).decodeToString())
++      val report = JSONObject(TailnetNative.status(directory, deviceName).decodeToString())
+       val state = report.getString("state")
+       if (startup) {
+         nodeStarted = state != "Unavailable"
+@@ -155,7 +170,7 @@ class OrcaTailnetModule : Module() {
+     try {
+       val directory = stateDirectory()
+       AndroidCrashStage.record(Stage.DIAL)
+-      val error = TailnetNative.open(socket.nativeId, directory, endpoint).decodeToString()
++      val error = TailnetNative.open(socket.nativeId, directory, deviceName, endpoint).decodeToString()
+       if (error.isNotEmpty()) {
+         AndroidCrashStage.record(Stage.DIAL_FAILED)
+         if (!socket.closed.get()) event(id, "error", "message" to error)
+diff --git a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+index e2fca33f5f2dd7d1f8c65c7a82251f49389b68f1..60a01a078d40014e6fdd83c9017fb5f6bba17df8 100644
+--- a/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
++++ b/mobile/modules/orca-tailscale/android/src/main/java/expo/modules/orcatailnet/TailnetNative.kt
+@@ -24,9 +24,9 @@ internal object TailnetNative {
+   }
+ 
+   external fun network(snapshot: ByteArray)
+-  external fun status(directory: String): ByteArray
++  external fun status(directory: String, deviceName: String): ByteArray
+   external fun create(id: Int)
+-  external fun open(id: Int, directory: String, endpoint: String): ByteArray
++  external fun open(id: Int, directory: String, deviceName: String, endpoint: String): ByteArray
+   external fun read(id: Int): ByteArray
+   external fun write(id: Int, kind: Int, data: ByteArray): Boolean
+   external fun path(id: Int): ByteArray
+diff --git a/mobile/modules/orca-tailscale/native/android.go b/mobile/modules/orca-tailscale/native/android.go
+index 7a5182bcf3f11a4ce2cc8838f95a0dd98df27740..0e9e3e9e1ce981794004e01fda4e8bdc7df5df0c 100644
+--- a/mobile/modules/orca-tailscale/native/android.go
++++ b/mobile/modules/orca-tailscale/native/android.go
+@@ -90,13 +90,13 @@ func copyToNative(data []byte) C.orca_bytes {
+ }
+ 
+ //export orca_status
+-func orca_status(dir *C.char) C.orca_bytes {
++func orca_status(dir, name *C.char) C.orca_bytes {
+ 	state := struct {
+ 		State   string `json:"state"`
+ 		AuthURL string `json:"authUrl,omitempty"`
+ 		Node    string `json:"node,omitempty"`
+ 	}{State: "Unavailable"}
+-	if node, err := startNode(C.GoString(dir)); err == nil {
++	if node, err := startNode(C.GoString(dir), C.GoString(name)); err == nil {
+ 		if monitor, ok := node.Sys().NetMon.GetOK(); ok {
+ 			networkMonitor.Store(monitor)
+ 		}
+@@ -125,12 +125,12 @@ func orca_create(id C.int) {
+ }
+ 
+ //export orca_open
+-func orca_open(id C.int, dir, endpoint *C.char) C.orca_bytes {
++func orca_open(id C.int, dir, name, endpoint *C.char) C.orca_bytes {
+ 	s, ok := sessions.Load(int(id))
+ 	if !ok {
+ 		return copyToNative([]byte("Connection closed"))
+ 	}
+-	server, err := startNode(C.GoString(dir))
++	server, err := startNode(C.GoString(dir), C.GoString(name))
+ 	if err != nil {
+ 		log.Printf("orca-tailnet: startup failed: %v", err)
+ 		return copyToNative([]byte("Could not start the built-in Tailscale node"))
+diff --git a/mobile/modules/orca-tailscale/native/jni_android.c b/mobile/modules/orca-tailscale/native/jni_android.c
+index 6125d929e78db14ba144a736f25cd363a8bfa384..9673c31f846d39ea8c7b68a7bb99910b9c8c0774 100644
+--- a/mobile/modules/orca-tailscale/native/jni_android.c
++++ b/mobile/modules/orca-tailscale/native/jni_android.c
+@@ -20,10 +20,16 @@ JNIEXPORT void JNICALL JNI_METHOD(network)(JNIEnv *env, jobject self, jbyteArray
+     (*env)->ReleaseByteArrayElements(env, data, raw, JNI_ABORT);
+ }
+ 
+-JNIEXPORT jbyteArray JNICALL JNI_METHOD(status)(JNIEnv *env, jobject self, jstring dir) {
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(status)(JNIEnv *env, jobject self, jstring dir, jstring name) {
+     const char *dir_utf8 = (*env)->GetStringUTFChars(env, dir, NULL);
+     if (dir_utf8 == NULL) return NULL;
+-    orca_bytes result = orca_status((char *)dir_utf8);
++    const char *name_utf8 = (*env)->GetStringUTFChars(env, name, NULL);
++    if (name_utf8 == NULL) {
++        (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
++        return NULL;
++    }
++    orca_bytes result = orca_status((char *)dir_utf8, (char *)name_utf8);
++    (*env)->ReleaseStringUTFChars(env, name, name_utf8);
+     (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
+     return to_array(env, result);
+ }
+@@ -32,7 +38,7 @@ JNIEXPORT void JNICALL JNI_METHOD(create)(JNIEnv *env, jobject self, jint id) {
+     orca_create(id);
+ }
+ 
+-JNIEXPORT jbyteArray JNICALL JNI_METHOD(open)(JNIEnv *env, jobject self, jint id, jstring dir, jstring endpoint) {
++JNIEXPORT jbyteArray JNICALL JNI_METHOD(open)(JNIEnv *env, jobject self, jint id, jstring dir, jstring name, jstring endpoint) {
+     const char *dir_utf8 = (*env)->GetStringUTFChars(env, dir, NULL);
+     if (dir_utf8 == NULL) return NULL;
+     const char *endpoint_utf8 = (*env)->GetStringUTFChars(env, endpoint, NULL);
+@@ -40,7 +46,14 @@ JNIEXPORT jbyteArray JNICALL JNI_METHOD(open)(JNIEnv *env, jobject self, jint id
+         (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
+         return NULL;
+     }
+-    orca_bytes result = orca_open(id, (char *)dir_utf8, (char *)endpoint_utf8);
++    const char *name_utf8 = (*env)->GetStringUTFChars(env, name, NULL);
++    if (name_utf8 == NULL) {
++        (*env)->ReleaseStringUTFChars(env, endpoint, endpoint_utf8);
++        (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
++        return NULL;
++    }
++    orca_bytes result = orca_open(id, (char *)dir_utf8, (char *)name_utf8, (char *)endpoint_utf8);
++    (*env)->ReleaseStringUTFChars(env, name, name_utf8);
+     (*env)->ReleaseStringUTFChars(env, endpoint, endpoint_utf8);
+     (*env)->ReleaseStringUTFChars(env, dir, dir_utf8);
+     return to_array(env, result);
+diff --git a/mobile/modules/orca-tailscale/native/tailnet.go b/mobile/modules/orca-tailscale/native/tailnet.go
+index 33937eda39abaa9bf68ae611899d3577ddc47c3f..173f4a12f32b395e894e6cceb5afde61cbfef67a 100644
+--- a/mobile/modules/orca-tailscale/native/tailnet.go
++++ b/mobile/modules/orca-tailscale/native/tailnet.go
+@@ -10,6 +10,7 @@ import (
+ 	"net/netip"
+ 	"net/url"
+ 	"os"
++	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -30,7 +31,19 @@ var (
+ 	nodeErr  error
+ )
+ 
+-func startNode(dir string) (*tsnet.Server, error) {
++var labelSeparator = regexp.MustCompile(`[^a-z0-9]+`)
++
++func nodeHostname(deviceName string) string {
++	// Leave room for the prefix in a single 63-byte DNS label.
++	const prefix = "orca-"
++	label := strings.Trim(labelSeparator.ReplaceAllString(strings.ToLower(deviceName), "-"), "-")
++	if label == "" {
++		label = "android"
++	}
++	return prefix + strings.TrimRight(label[:min(len(label), 63-len(prefix))], "-")
++}
++
++func startNode(dir, deviceName string) (*tsnet.Server, error) {
+ 	nodeOnce.Do(func() {
+ 		defer func() {
+ 			if failure := recover(); failure != nil {
+@@ -40,7 +53,7 @@ func startNode(dir string) (*tsnet.Server, error) {
+ 		if nodeErr = configureNodeDirectory(dir); nodeErr != nil {
+ 			return
+ 		}
+-		server := &tsnet.Server{Dir: dir, Hostname: "orca-android", UserLogf: func(string, ...any) {}}
++		server := &tsnet.Server{Dir: dir, Hostname: nodeHostname(deviceName), UserLogf: func(string, ...any) {}}
+ 		nodeErr = server.Start()
+ 		if nodeErr == nil {
+ 			node = server
+diff --git a/mobile/modules/orca-tailscale/native/tailnet_test.go b/mobile/modules/orca-tailscale/native/tailnet_test.go
+index 8d1409f36be86559592b04b72000b0ea2af12b88..7c4c5be98bc6e9e2c4e722e2ef7910f153c26d13 100644
+--- a/mobile/modules/orca-tailscale/native/tailnet_test.go
++++ b/mobile/modules/orca-tailscale/native/tailnet_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http/httptest"
+ 	"net/netip"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -21,6 +22,22 @@ import (
+ 	"tailscale.com/types/logger"
+ )
+ 
++func TestNodeHostname(t *testing.T) {
++	for _, tt := range []struct{ name, want string }{
++		{"Pixel 9 Pro", "orca-pixel-9-pro"},
++		{"  Galaxy...Tab_S10+ ", "orca-galaxy-tab-s10"},
++		{"Xiao Mi 15", "orca-xiao-mi-15"},
++		{"", "orca-android"},
++		{"🐋", "orca-android"},
++		{strings.Repeat("a", 70), "orca-" + strings.Repeat("a", 58)},
++		{strings.Repeat("b", 57) + " Pro", "orca-" + strings.Repeat("b", 57)},
++	} {
++		if got := nodeHostname(tt.name); got != tt.want {
++			t.Errorf("nodeHostname(%q) = %q, want %q", tt.name, got, tt.want)
++		}
++	}
++}
++
+ func TestTailnetWebSocketFrames(t *testing.T) {
+ 	netns.SetEnabled(false)
+ 	t.Cleanup(func() { netns.SetEnabled(true) })
+@@ -34,9 +51,9 @@ func TestTailnetWebSocketFrames(t *testing.T) {
+ 	control.HTTPTestServer = httptest.NewServer(control)
+ 	t.Cleanup(control.HTTPTestServer.Close)
+ 
+-	start := func(name string) *tsnet.Server {
++	start := func(dir, name string) *tsnet.Server {
+ 		t.Helper()
+-		server := &tsnet.Server{Dir: t.TempDir(), Hostname: name, ControlURL: control.HTTPTestServer.URL, UserLogf: t.Logf}
++		server := &tsnet.Server{Dir: dir, Hostname: name, ControlURL: control.HTTPTestServer.URL, UserLogf: t.Logf}
+ 		t.Cleanup(func() { server.Close() })
+ 		if _, err := server.Up(ctx); err != nil {
+ 			t.Fatal(err)
+@@ -44,8 +61,17 @@ func TestTailnetWebSocketFrames(t *testing.T) {
+ 		return server
+ 	}
+ 
+-	host := start("orca-host")
+-	node := start("orca-android")
++	host := start(t.TempDir(), "orca-host")
++	dir := t.TempDir()
++	previous := start(dir, "orca-android")
++	oldIP, _ := previous.TailscaleIPs()
++	if err := previous.Close(); err != nil {
++		t.Fatal(err)
++	}
++	node := start(dir, nodeHostname("Pixel 9"))
++	if ip, _ := node.TailscaleIPs(); !ip.IsValid() || ip != oldIP {
++		t.Fatalf("renaming the node changed its IP from %v to %v", oldIP, ip)
++	}
+ 	listener, err := host.Listen("tcp", ":6768")
+ 	if err != nil {
+ 		t.Fatal(err)
