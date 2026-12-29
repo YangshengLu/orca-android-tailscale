@@ -7,7 +7,7 @@
   "tailscale": "v1.106.8",
   "android": {
     "package": "dev.orca.app.tailscale",
-    "versionCode": 51
+    "versionCode": 52
   },
-  "patchedTree": "762a056bd105483af0fb3bbf67ad2c67a71886c2"
+  "patchedTree": "e8d9c743573c9ba84e639bdc2c9bfd610eea21b5"
 }
